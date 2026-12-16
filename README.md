@@ -1,4 +1,8 @@
-# OpenDecompile-Reasoning
+<p align="center">
+  <img src="assets/logo.svg" alt="OpenDecompile-Reasoning logo" width="120">
+</p>
+
+<h1 align="center">OpenDecompile-Reasoning</h1>
 
 Automated synthetic dataset generation pipeline for **verified decompilation, type/struct reconstruction, and reverse-engineering reasoning** using **Ghidra Headless**, multi-architecture compilation (**C11, C++20, Rust 2021, Zig 0.13** across `x86_64` and `aarch64`), and **ASan/UBSan differential fuzzing**.
 

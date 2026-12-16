@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/j-carv/OpenDecompile-Reasoning/security/advisories/new
+    about: Please report security issues privately, not as public issues.
+  - name: Dataset on Hugging Face
+    url: https://huggingface.co/datasets/FL4KWasTaken/OpenDecompile-Reasoning
+    about: Browse the published dataset and its card.

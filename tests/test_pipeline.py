@@ -1,0 +1,281 @@
+"""Unit tests for LLM parsing, deduplication, SQLite checkpoints, Parquet export, and orchestration."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import pytest
+from pydantic import BaseModel
+
+from scripts.run_pipeline import build_job_plan, get_free_disk_gb
+from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
+from src.exporter import (
+    PARQUET_SCHEMA,
+    CheckpointStore,
+    DatasetRecord,
+    compute_sample_id,
+    deduplicate_records,
+    export_dataset_to_parquet,
+    stratified_train_test_split,
+)
+from src.generator import Domain, SourceGenerator, strip_markdown_code_fences
+from src.ghidra_runner import DecompilationResult, evaluate_complexity_gate
+from src.llm_client import (
+    AsyncLLMClient,
+    LLMClientError,
+    build_strict_json_schema,
+    extract_json_object,
+    is_rate_limit_error,
+)
+from src.reconstructor import CodeReconstructor, ReconstructionResult
+
+
+class _FakeLLMClient(AsyncLLMClient):
+    """In-memory stub LLM client for deterministic offline testing."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(PipelineConfig(llm_api_key="test-key"))
+        self.payload = payload
+        self.captured_prompts: list[str] = []
+
+    async def complete_json(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[BaseModel],
+        temperature: float = 0.2,
+        max_tokens: int = 8192,
+        reasoning_effort: str | None = None,
+    ) -> Any:
+        _ = (model, system_prompt, temperature, max_tokens, reasoning_effort)
+        self.captured_prompts.append(user_prompt)
+        return response_model.model_validate(self.payload)
+
+
+def _make_record(
+    *,
+    source_group_id: str = "src00000_binary_parser_c",
+    domain: str = "binary_parser",
+    source_lang: str = "c",
+    arch: str = "x86_64",
+    opt_level: str = "-O3",
+    pseudo_c: str = "void FUN_00101000(long param_1) { return; }",
+) -> DatasetRecord:
+    return DatasetRecord(
+        id=compute_sample_id(pseudo_c, arch, opt_level),
+        source_group_id=source_group_id,
+        domain=domain,
+        source_lang=source_lang,
+        arch=arch,
+        opt_level=opt_level,
+        ghidra_pseudo_c=pseudo_c,
+        disassembly="0x0000: ret",
+        reasoning_trace="Deduced void return and single pointer argument.",
+        reconstructed_code="int32_t target_fn(const uint8_t *i, size_t n, uint8_t *o, size_t *m) { return 0; }",
+        original_code="int32_t target_fn(const uint8_t *i, size_t n, uint8_t *o, size_t *m) { return 0; }",
+        fuzz_tests_passed=2000,
+        asan_ubsan_clean=True,
+        disasm_instructions=48,
+        branch_count=6,
+        difficulty="medium",
+    )
+
+
+def test_extract_json_object_and_fence_stripping() -> None:
+    assert extract_json_object('{"a": 1}') == {"a": 1}
+    assert extract_json_object('Here is JSON:\n```json\n{"k": "v"}\n```') == {"k": "v"}
+    with pytest.raises(LLMClientError):
+        extract_json_object("not json at all")
+
+    fenced = "```c\nint32_t target_fn(void) { return 0; }\n```"
+    assert strip_markdown_code_fences(fenced) == "int32_t target_fn(void) { return 0; }\n"
+
+
+def test_deduplication_removes_exact_and_structural_duplicates() -> None:
+    r1 = _make_record(pseudo_c="int FUN_00101100(int uVar1) { return uVar1 + 0x10; }")
+    r2 = _make_record(pseudo_c="int FUN_00101100(int uVar1) { return uVar1 + 0x10; }")
+    # Same structure with different Ghidra auto-names and hex address
+    r3 = _make_record(pseudo_c="int FUN_00109999(int uVar7) { return uVar7 + 0x20; }")
+    r4 = _make_record(pseudo_c="int FUN_00102200(int uVar1) { return uVar1 * 3; }")
+
+    deduped = deduplicate_records([r1, r2, r3, r4])
+    assert len(deduped) == 2
+    assert deduped[0].id == r1.id
+    assert deduped[1].id == r4.id
+
+
+def test_stratified_split_and_parquet_export(tmp_path: Path) -> None:
+    records: list[DatasetRecord] = []
+    for domain in ("binary_parser", "crypto"):
+        for lang in ("c", "zig"):
+            for group_idx in range(10):
+                gid = f"src{group_idx:03d}_{domain}_{lang}"
+                for arch in ("x86_64", "aarch64"):
+                    records.append(
+                        _make_record(
+                            source_group_id=gid,
+                            domain=domain,
+                            source_lang=lang,
+                            arch=arch,
+                            pseudo_c=f"int FUN_{group_idx}(int x) {{ return x + {group_idx} * {len(domain) + len(lang)}; }}",
+                        )
+                    )
+
+    train, test = stratified_train_test_split(records, test_ratio=0.1)
+    assert len(train) == 72
+    assert len(test) == 8
+    # Zero data leakage: no source_group_id appears in both train and test
+    assert {r.source_group_id for r in train}.isdisjoint({r.source_group_id for r in test})
+
+    summary = export_dataset_to_parquet(records, tmp_path, test_ratio=0.1)
+    assert summary.train_count == 72
+    assert summary.test_count == 8
+    assert summary.train_parquet.is_file()
+    assert summary.test_parquet.is_file()
+
+    train_table = pq.read_table(summary.train_parquet)
+    test_table = pq.read_table(summary.test_parquet)
+    assert train_table.schema.equals(PARQUET_SCHEMA)
+    assert test_table.schema.equals(PARQUET_SCHEMA)
+    assert train_table.num_rows == 72
+    assert test_table.num_rows == 8
+
+
+def test_checkpoint_store_roundtrip(tmp_path: Path) -> None:
+    store = CheckpointStore(tmp_path / "state.sqlite3")
+    rec = _make_record()
+
+    assert store.get_status("job_1") is None
+    store.record_success("job_1", rec)
+    store.record_failure(
+        job_key="job_2",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O3",
+        stage="fuzz",
+        message="Output mismatch at case #4",
+    )
+
+    assert store.get_status("job_1") == "verified"
+    assert store.get_status("job_2") == "failed"
+
+    loaded = store.load_verified_records()
+    assert len(loaded) == 1
+    assert loaded[0].id == rec.id
+
+    stats = store.summary_stats()
+    assert stats["verified"] == 1
+    assert stats["failed"] == 1
+    assert stats["fail_fuzz"] == 1
+
+    assert store.get_cached_source("src00000_binary_parser_c") is None
+    store.save_cached_source(
+        source_group_id="src00000_binary_parser_c",
+        domain="binary_parser",
+        source_lang="c",
+        source_code="int32_t target_fn(void) { return 0; }",
+    )
+    assert store.get_cached_source("src00000_binary_parser_c") == "int32_t target_fn(void) { return 0; }"
+
+
+def test_build_job_plan_distribution() -> None:
+    jobs = build_job_plan(
+        num_samples=20,
+        domains=[Domain.BINARY_PARSER, Domain.CRYPTO],
+        langs=[SourceLang.C, SourceLang.RUST],
+        archs=[Architecture.X86_64, Architecture.AARCH64],
+        opt_levels=[OptLevel.O2, OptLevel.O3],
+    )
+    assert len(jobs) == 20
+    assert len({j.job_key for j in jobs}) == 20
+
+
+def test_generator_and_reconstructor_with_mock_llm() -> None:
+    async def _run() -> None:
+        gen_client = _FakeLLMClient(
+            {
+                "title": "TLV Checksum Parser",
+                "summary": "Parses TLV frames and returns a checksum.",
+                "source_code": "```c\nint32_t target_fn(const uint8_t *i, size_t n, uint8_t *o, size_t *m) { return 0; }\n```",
+            }
+        )
+        generator = SourceGenerator(gen_client, PipelineConfig())
+        sample = await generator.generate(Domain.BINARY_PARSER, SourceLang.C, sample_index=0)
+        assert "target_fn" in sample.source_code
+        assert not sample.source_code.startswith("```")
+
+        recon_client = _FakeLLMClient(
+            {
+                "reasoning_trace": "Step 1: Analyzed param_1 pointer arithmetic and unsigned comparisons.",
+                "reconstructed_code": "int32_t target_fn(const uint8_t *i, size_t n, uint8_t *o, size_t *m) { return 0; }",
+            }
+        )
+        reconstructor = CodeReconstructor(recon_client, PipelineConfig())
+        decomp = DecompilationResult(
+            decompiled_c="undefined8 FUN_00101000(void) { return 0; }",
+            disassembly="0x0000: xor eax, eax\n0x0002: ret",
+            ghidra_signature="undefined8 FUN_00101000(void)",
+            entry_address="0x101000",
+            image_base="0x100000",
+            target_offset="0x1000",
+            elapsed_seconds=1.2,
+        )
+        recon = await reconstructor.reconstruct(
+            decomp,
+            source_lang=SourceLang.C,
+            arch=Architecture.X86_64,
+            opt_level=OptLevel.O3,
+        )
+        assert "target_fn" in recon.reconstructed_code
+        assert "FUN_00101000" in recon_client.captured_prompts[0]
+
+    asyncio.run(_run())
+
+
+def test_codex_strict_schema_and_disk_guard(tmp_path: Path) -> None:
+    schema = build_strict_json_schema(ReconstructionResult)
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"reasoning_trace", "reconstructed_code"}
+    assert get_free_disk_gb(tmp_path) >= 0.0
+
+
+def test_complexity_gate_rejects_trivial_and_accepts_rich_decomp() -> None:
+    cfg = PipelineConfig()
+    trivial = DecompilationResult(
+        decompiled_c="int FUN_00101000(int x) {\n  return x + 1;\n}",
+        disassembly="0x0000: lea eax, [rdi + 1]\n0x0003: ret",
+        ghidra_signature="int FUN_00101000(int)",
+        entry_address="0x101000",
+        image_base="0x100000",
+        target_offset="0x1000",
+        elapsed_seconds=0.5,
+    )
+    ok_trivial = evaluate_complexity_gate(trivial, cfg)
+    assert ok_trivial.passed is False
+    assert "Too trivial" in ok_trivial.reason
+
+    rich_disasm = "\n".join(
+        [f"0x{i * 4:04x}: {'jne 0x100' if i % 8 == 0 else 'add eax, edx'}" for i in range(45)]
+    )
+    rich_c = "\n".join([f"  acc = (acc ^ in_buf[{i}]) * 0x01000193U;" for i in range(25)])
+    rich = DecompilationResult(
+        decompiled_c=f"int FUN_00101000(void) {{\n{rich_c}\n  return acc;\n}}",
+        disassembly=rich_disasm,
+        ghidra_signature="int FUN_00101000(void)",
+        entry_address="0x101000",
+        image_base="0x100000",
+        target_offset="0x1000",
+        elapsed_seconds=0.5,
+    )
+    ok_rich = evaluate_complexity_gate(rich, cfg)
+    assert ok_rich.passed is True
+    assert ok_rich.difficulty == "medium"
+    assert ok_rich.disasm_instructions == 45
+    assert is_rate_limit_error("HTTP 429 Too Many Requests: usage limit reached") is True
+    assert is_rate_limit_error("syntax error on line 3") is False

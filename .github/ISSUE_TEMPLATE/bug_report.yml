@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in the pipeline or the dataset is broken or wrong.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a problem! Please search existing issues first.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Source generation
+        - Compilation / stripping
+        - Ghidra extraction
+        - Reconstruction
+        - Fuzzer oracle
+        - Export / dedup / splits
+        - Docker / setup
+        - Published dataset sample
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands, config, or the `source_group_id` of the affected dataset sample.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Remove API keys and other secrets before pasting.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version
+      placeholder: e.g. 8cef10e
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: Docker on Windows 11 / native Ubuntu 24.04, arch, etc.

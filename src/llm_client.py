@@ -1,0 +1,309 @@
+"""Async LLM client supporting OpenAI-compatible HTTP APIs and authenticated Codex CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from src.config import LLMBackend, PipelineConfig
+
+T = TypeVar("T", bound=BaseModel)
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+class LLMClientError(RuntimeError):
+    """Raised when an LLM call fails or returns invalid structured JSON."""
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Extract and parse the first valid JSON object from an LLM response."""
+    text = raw_text.strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    match = _JSON_BLOCK_RE.search(text)
+    if match:
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError as exc:
+            raise LLMClientError(f"Malformed JSON object in LLM response: {exc}") from exc
+
+    raise LLMClientError("No JSON object found in LLM response.")
+
+
+_RATE_LIMIT_MARKERS = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "429",
+    "usage limit",
+    "quota",
+    "try again in",
+)
+
+
+def is_rate_limit_error(text: str) -> bool:
+    """Return True if stderr/message indicates a temporary provider rate or usage limit."""
+    lower = text.lower()
+    return any(marker in lower for marker in _RATE_LIMIT_MARKERS)
+
+
+def build_strict_json_schema(response_model: type[BaseModel]) -> dict[str, Any]:
+    """Generate a strict JSON Schema compatible with `codex exec --output-schema`."""
+    schema = response_model.model_json_schema()
+    schema["additionalProperties"] = False
+    if "properties" in schema and isinstance(schema["properties"], dict):
+        schema["required"] = list(schema["properties"].keys())
+    return schema
+
+
+class AsyncLLMClient:
+    """Provider-agnostic async client supporting HTTP APIs and `codex exec` CLI."""
+
+    def __init__(self, config: PipelineConfig | None = None) -> None:
+        self.config = config or PipelineConfig()
+        self._client: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> AsyncLLMClient:
+        if self.config.llm_backend == LLMBackend.OPENAI_API:
+            headers = {"Content-Type": "application/json"}
+            if self.config.llm_api_key:
+                headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
+            self._client = httpx.AsyncClient(
+                base_url=self.config.llm_base_url.rstrip("/"),
+                headers=headers,
+                timeout=httpx.Timeout(self.config.llm_timeout_seconds),
+            )
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def complete_json(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        temperature: float = 0.2,
+        max_tokens: int = 8192,
+        reasoning_effort: str | None = None,
+    ) -> T:
+        """Execute a structured JSON completion via the configured backend."""
+        if self.config.llm_backend == LLMBackend.CODEX_CLI:
+            return await self._complete_via_codex_cli(
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=response_model,
+                reasoning_effort=reasoning_effort,
+            )
+        return await self._complete_via_http(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_model=response_model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+    async def _complete_via_codex_cli(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        reasoning_effort: str | None = None,
+    ) -> T:
+        codex_bin = shutil.which(self.config.codex_cli_bin) or self.config.codex_cli_bin
+        if shutil.which(codex_bin) is None and not Path(codex_bin).is_file():
+            raise LLMClientError(
+                f"Codex CLI binary '{self.config.codex_cli_bin}' not found in PATH. "
+                "Install it with `npm install -g @openai/codex` and sign in with `codex login`."
+            )
+
+        combined_prompt = (
+            f"SYSTEM INSTRUCTIONS:\n{system_prompt}\n\n"
+            f"USER TASK:\n{user_prompt}\n\n"
+            "IMPORTANT: Do not run shell commands or modify files. "
+            "Respond ONLY with the JSON object matching the required output schema."
+        )
+        schema_dict = build_strict_json_schema(response_model)
+        last_error: Exception | None = None
+        normal_attempt = 0
+        rate_limit_waits = 0
+
+        while normal_attempt < self.config.llm_max_retries:
+            with tempfile.TemporaryDirectory(prefix="codex_req_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                schema_path = tmp_dir / "schema.json"
+                output_path = tmp_dir / "last_message.json"
+                schema_path.write_text(json.dumps(schema_dict, indent=2), encoding="utf-8")
+
+                cmd = [
+                    codex_bin,
+                    "exec",
+                    "--model",
+                    model,
+                ]
+                if reasoning_effort:
+                    cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
+                cmd.extend(
+                    [
+                        "--output-schema",
+                        str(schema_path),
+                        "--output-last-message",
+                        str(output_path),
+                        "--skip-git-repo-check",
+                        "--sandbox",
+                        "read-only",
+                        "-",
+                    ]
+                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout_b, stderr_b = await asyncio.wait_for(
+                        proc.communicate(combined_prompt.encode("utf-8")),
+                        timeout=self.config.llm_timeout_seconds,
+                    )
+                    stdout_text = stdout_b.decode("utf-8", errors="replace")
+                    stderr_text = stderr_b.decode("utf-8", errors="replace")
+
+                    if proc.returncode != 0:
+                        combined_err = f"{stderr_text}\n{stdout_text}"
+                        if (
+                            is_rate_limit_error(combined_err)
+                            and rate_limit_waits < self.config.codex_max_rate_limit_waits
+                        ):
+                            rate_limit_waits += 1
+                            cooldown = min(
+                                self.config.codex_rate_limit_cooldown_seconds * rate_limit_waits,
+                                600.0,
+                            )
+                            await asyncio.sleep(cooldown)
+                            continue
+                        raise LLMClientError(
+                            f"codex exec failed (exit {proc.returncode}): {stderr_text[-500:]}"
+                        )
+
+                    raw_content = (
+                        output_path.read_text(encoding="utf-8")
+                        if output_path.is_file() and output_path.stat().st_size > 0
+                        else stdout_text
+                    )
+                    parsed_dict = extract_json_object(raw_content)
+                    return response_model.model_validate(parsed_dict)
+                except (
+                    TimeoutError,
+                    OSError,
+                    LLMClientError,
+                    ValidationError,
+                ) as exc:
+                    last_error = exc
+                    normal_attempt += 1
+                    if normal_attempt < self.config.llm_max_retries:
+                        await asyncio.sleep(min(2.0 ** (normal_attempt - 1), 16.0))
+
+        raise LLMClientError(
+            f"Codex CLI call failed after {self.config.llm_max_retries} attempts: {last_error}"
+        ) from last_error
+
+    async def _complete_via_http(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        temperature: float,
+        max_tokens: int,
+    ) -> T:
+        if not self.config.llm_api_key:
+            raise LLMClientError(
+                "GHIDRA_RE_LLM_API_KEY is not set. Configure an API key or use --backend codex_cli."
+            )
+
+        owns_client = self._client is None
+        if owns_client:
+            await self.__aenter__()
+        assert self._client is not None
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        last_error: Exception | None = None
+        try:
+            for attempt in range(1, self.config.llm_max_retries + 1):
+                try:
+                    resp = await self._client.post("/chat/completions", json=payload)
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        raise LLMClientError(
+                            f"Transient HTTP {resp.status_code}: {resp.text[:300]}"
+                        )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    if not isinstance(content, str) or not content.strip():
+                        raise LLMClientError("Empty message content returned by LLM.")
+                    parsed_dict = extract_json_object(content)
+                    return response_model.model_validate(parsed_dict)
+                except (
+                    httpx.HTTPError,
+                    KeyError,
+                    IndexError,
+                    LLMClientError,
+                    ValidationError,
+                ) as exc:
+                    last_error = exc
+                    if attempt < self.config.llm_max_retries:
+                        backoff = min(2.0 ** (attempt - 1), 16.0)
+                        await asyncio.sleep(backoff)
+            raise LLMClientError(
+                f"LLM call failed after {self.config.llm_max_retries} attempts: {last_error}"
+            ) from last_error
+        finally:
+            if owns_client:
+                await self.__aexit__()

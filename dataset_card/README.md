@@ -29,6 +29,10 @@ configs:
         path: data/test-*.parquet
 ---
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/j-carv/OpenDecompile-Reasoning/main/assets/logo.png" alt="OpenDecompile-Reasoning logo" width="120">
+</p>
+
 # OpenDecompile-Reasoning
 
 > **Deterministic Verification Seal:** Zero samples in this dataset are unverified LLM outputs. Every single row was compiled from self-contained **C11, C++20, Rust 2021, or Zig 0.13** source code across `x86_64` and `aarch64` (`-O0`, `-O2`, `-O3`), stripped of all symbols (`strip --strip-all`), decompiled via **Ghidra Headless 11.2.1**, filtered through an anti-triviality complexity gate, paired with a detailed step-by-step **`reasoning_trace`** (avg ~2,880 chars/sample), and verified for **100% bit-for-bit functional equivalence** across **2,000 differential fuzzing inputs** under **AddressSanitizer + UndefinedBehaviorSanitizer** (and Rust/Zig runtime safety checks).

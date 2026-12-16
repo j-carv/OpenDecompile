@@ -3,7 +3,7 @@
 Automated synthetic dataset generation pipeline for **verified decompilation, type/struct reconstruction, and reverse-engineering reasoning** using **Ghidra Headless**, multi-architecture compilation (**C11, C++20, Rust 2021, Zig 0.13** across `x86_64` and `aarch64`), and **ASan/UBSan differential fuzzing**.
 
 - **Published Dataset (Hugging Face):** [`FL4KWasTaken/OpenDecompile-Reasoning`](https://huggingface.co/datasets/FL4KWasTaken/OpenDecompile-Reasoning)
-- **License:** Apache-2.0
+- **License:** [Apache-2.0](LICENSE)
 
 ## Pipeline Architecture
 
@@ -76,3 +76,13 @@ docker run --rm --cpus 4 --memory 8g \
 # Export Parquet snapshot from SQLite checkpoints at any time:
 .\scripts\run_docker.ps1 -ExportOnly
 ```
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our
+[Code of Conduct](CODE_OF_CONDUCT.md) before opening an issue or pull request. To report a
+security vulnerability, see [SECURITY.md](SECURITY.md).
+
+## License
+
+Released under the [Apache License 2.0](LICENSE).

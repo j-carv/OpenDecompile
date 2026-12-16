@@ -11,7 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from scripts.run_pipeline import build_job_plan, get_free_disk_gb
-from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
+from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
 from src.exporter import (
     PARQUET_SCHEMA,
     CheckpointStore,
@@ -279,3 +279,17 @@ def test_complexity_gate_rejects_trivial_and_accepts_rich_decomp() -> None:
     assert ok_rich.disasm_instructions == 45
     assert is_rate_limit_error("HTTP 429 Too Many Requests: usage limit reached") is True
     assert is_rate_limit_error("syntax error on line 3") is False
+
+
+def test_openrouter_endpoint_resolution() -> None:
+    cfg = PipelineConfig(
+        llm_backend=LLMBackend.OPENROUTER,
+        openrouter_api_key="sk-or-test-key",
+    )
+    client = AsyncLLMClient(cfg)
+    base_url, api_key, headers = client._resolve_http_endpoint()
+    assert base_url == "https://openrouter.ai/api/v1"
+    assert api_key == "sk-or-test-key"
+    assert headers["Authorization"] == "Bearer sk-or-test-key"
+    assert "HTTP-Referer" in headers
+    assert headers["X-Title"] == "OpenDecompile"

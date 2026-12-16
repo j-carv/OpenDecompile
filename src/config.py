@@ -36,6 +36,7 @@ class LLMBackend(StrEnum):
     """Supported LLM execution backends."""
 
     OPENAI_API = "openai_api"
+    OPENROUTER = "openrouter"
     CODEX_CLI = "codex_cli"
 
 
@@ -89,6 +90,22 @@ class PipelineConfig(BaseSettings):
     llm_api_key: str = Field(
         default="",
         description="API key for the LLM provider (set via GHIDRA_RE_LLM_API_KEY).",
+    )
+    openrouter_base_url: str = Field(
+        default="https://openrouter.ai/api/v1",
+        description="Base URL for the OpenRouter chat completions API.",
+    )
+    openrouter_api_key: str = Field(
+        default="",
+        description="OpenRouter API key (set via GHIDRA_RE_OPENROUTER_API_KEY or OPENROUTER_API_KEY).",
+    )
+    openrouter_site_url: str = Field(
+        default="https://github.com/j-carv/OpenDecompile",
+        description="HTTP-Referer header sent to OpenRouter for app attribution.",
+    )
+    openrouter_app_name: str = Field(
+        default="OpenDecompile",
+        description="X-Title header sent to OpenRouter for app attribution.",
     )
     generator_model: str = Field(
         default="gpt-6-luna",

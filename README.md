@@ -1,12 +1,13 @@
 <p align="center">
-  <img src="assets/logo.png" alt="OpenDecompile-Reasoning logo" width="120">
+  <img src="assets/logo.png" alt="OpenDecompile logo" width="120">
 </p>
 
-<h1 align="center">OpenDecompile-Reasoning</h1>
+<h1 align="center">OpenDecompile</h1>
 
 Automated synthetic dataset generation pipeline for **verified decompilation, type/struct reconstruction, and reverse-engineering reasoning** using **Ghidra Headless**, multi-architecture compilation (**C11, C++20, Rust 2021, Zig 0.13** across `x86_64` and `aarch64`), and **ASan/UBSan differential fuzzing**.
 
 - **Published Dataset (Hugging Face):** [`FL4KWasTaken/OpenDecompile-Reasoning`](https://huggingface.co/datasets/FL4KWasTaken/OpenDecompile-Reasoning)
+- **Pipeline Repository (GitHub):** [`j-carv/OpenDecompile`](https://github.com/j-carv/OpenDecompile)
 - **License:** [Apache-2.0](LICENSE)
 
 ## Pipeline Architecture
@@ -23,7 +24,7 @@ Every verified sample goes through a closed-loop deterministic verification cycl
 ## Repository Layout
 
 ```text
-OpenDecompile-Reasoning/
+OpenDecompile/
 ├── docker/Dockerfile                # Ubuntu 24.04 + Ghidra 11.2.1 + OpenJDK 21 + Clang + Rust + Zig + QEMU + Codex CLI
 ├── src/
 │   ├── config.py                    # Typed pydantic-settings configuration
@@ -58,7 +59,45 @@ docker build -f docker/Dockerfile -t ghidra-re-dataset .
 docker run --rm ghidra-re-dataset
 ```
 
-### 2. Run Pipeline (OpenAI-Compatible API or OpenRouter)
+### 2. Run Pipeline with OpenRouter
+
+```bash
+docker run --rm --cpus 4 --memory 8g \
+  -e OPENROUTER_API_KEY="sk-or-v1-your-key" \
+  -v "${PWD}/output:/workspace/output" \
+  ghidra-re-dataset \
+  python -m scripts.run_pipeline \
+    --backend openrouter \
+    --generator-model "meta-llama/muse-spark-1.3-contributor" \
+    --reconstructor-model "meta-llama/muse-spark-1.3-contributor" \
+    --generator-effort none \
+    --reconstructor-effort medium \
+    --num-samples 6000 \
+    --llm-workers 20 \
+    --cpu-workers 3 \
+    --output-dir /workspace/output
+```
+
+Or on Windows PowerShell:
+
+```powershell
+.\scripts\run_docker.ps1 `
+  -Backend openrouter `
+  -OpenRouterApiKey "sk-or-v1-your-key" `
+  -GeneratorModel "meta-llama/muse-spark-1.3-contributor" `
+  -ReconstructorModel "meta-llama/muse-spark-1.3-contributor" `
+  -NumSamples 6000
+```
+
+### 3. Run Pipeline with Codex CLI (ChatGPT Subscription)
+
+```powershell
+.\scripts\run_docker.ps1 -Backend codex_cli -NumSamples 6000 -LlmWorkers 20 -CpuWorkers 3
+# Export Parquet snapshot from SQLite checkpoints at any time:
+.\scripts\run_docker.ps1 -ExportOnly
+```
+
+### 4. Run Pipeline with Any OpenAI-Compatible API / Local Ollama
 
 ```bash
 docker run --rm --cpus 4 --memory 8g \
@@ -67,11 +106,13 @@ docker run --rm --cpus 4 --memory 8g \
   -v "${PWD}/output:/workspace/output" \
   ghidra-re-dataset \
   python -m scripts.run_pipeline \
+    --backend openai_api \
     --num-samples 1000 \
     --llm-workers 12 \
     --cpu-workers 3 \
     --output-dir /workspace/output
 ```
+<<<<<<< HEAD
 
 ### 3. Run Pipeline via Codex CLI (Windows PowerShell)
 
@@ -90,3 +131,5 @@ security vulnerability, see [SECURITY.md](SECURITY.md).
 ## License
 
 Released under the [Apache License 2.0](LICENSE).
+=======
+>>>>>>> 41db7e1 (feat: add first-class OpenRouter backend and update repo name to OpenDecompile)

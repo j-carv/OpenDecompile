@@ -196,4 +196,4 @@ sft_train = ds["train"].map(format_for_sft)
 
 - **Self-contained ABI scope:** Samples implement pure, deterministic buffer-processing functions (`target_fn(in_buf, in_len, out_buf, out_len)`) rather than full multi-binary applications with complex OS syscalls, networking, or GUI frameworks.
 - **No commercial obfuscation:** Binaries are compiled with standard Clang/GCC/Rustc/Zig toolchains and stripped (`strip --strip-all`); commercial packers, anti-tamper protections, and VM-based obfuscators (e.g., VMProtect, Themida) are out of scope.
-- **Iterative growth:** This dataset is actively expanding via the open, resumable [`OpenDecompile-Reasoning`](https://github.com/j-carv/OpenDecompile-Reasoning) pipeline toward 20,000+ verified samples.
+- **Iterative growth:** This dataset is actively expanding via the open, resumable [`OpenDecompile`](https://github.com/j-carv/OpenDecompile) pipeline toward 20,000+ verified samples.

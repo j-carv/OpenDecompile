@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -90,13 +91,33 @@ class AsyncLLMClient:
         self.config = config or PipelineConfig()
         self._client: httpx.AsyncClient | None = None
 
+    def _resolve_http_endpoint(self) -> tuple[str, str, dict[str, str]]:
+        """Resolve base URL, API key, and extra headers for HTTP backends (OpenAI or OpenRouter)."""
+        headers = {"Content-Type": "application/json"}
+        if self.config.llm_backend == LLMBackend.OPENROUTER:
+            api_key = (
+                self.config.openrouter_api_key
+                or os.environ.get("OPENROUTER_API_KEY", "")
+                or self.config.llm_api_key
+            )
+            base_url = self.config.openrouter_base_url.rstrip("/")
+            if self.config.openrouter_site_url:
+                headers["HTTP-Referer"] = self.config.openrouter_site_url
+            if self.config.openrouter_app_name:
+                headers["X-Title"] = self.config.openrouter_app_name
+        else:
+            api_key = self.config.llm_api_key
+            base_url = self.config.llm_base_url.rstrip("/")
+
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return base_url, api_key, headers
+
     async def __aenter__(self) -> AsyncLLMClient:
-        if self.config.llm_backend == LLMBackend.OPENAI_API:
-            headers = {"Content-Type": "application/json"}
-            if self.config.llm_api_key:
-                headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
+        if self.config.llm_backend in (LLMBackend.OPENAI_API, LLMBackend.OPENROUTER):
+            base_url, _, headers = self._resolve_http_endpoint()
             self._client = httpx.AsyncClient(
-                base_url=self.config.llm_base_url.rstrip("/"),
+                base_url=base_url,
                 headers=headers,
                 timeout=httpx.Timeout(self.config.llm_timeout_seconds),
             )
@@ -134,6 +155,7 @@ class AsyncLLMClient:
             response_model=response_model,
             temperature=temperature,
             max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         )
 
     async def _complete_via_codex_cli(
@@ -252,10 +274,17 @@ class AsyncLLMClient:
         response_model: type[T],
         temperature: float,
         max_tokens: int,
+        reasoning_effort: str | None = None,
     ) -> T:
-        if not self.config.llm_api_key:
+        _, api_key, _ = self._resolve_http_endpoint()
+        if not api_key:
+            env_hint = (
+                "OPENROUTER_API_KEY / GHIDRA_RE_OPENROUTER_API_KEY"
+                if self.config.llm_backend == LLMBackend.OPENROUTER
+                else "GHIDRA_RE_LLM_API_KEY"
+            )
             raise LLMClientError(
-                "GHIDRA_RE_LLM_API_KEY is not set. Configure an API key or use --backend codex_cli."
+                f"{env_hint} is not set. Configure an API key or use --backend codex_cli."
             )
 
         owns_client = self._client is None
@@ -273,6 +302,12 @@ class AsyncLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if (
+            self.config.llm_backend == LLMBackend.OPENROUTER
+            and reasoning_effort
+            and reasoning_effort != "none"
+        ):
+            payload["reasoning"] = {"effort": reasoning_effort}
 
         last_error: Exception | None = None
         try:

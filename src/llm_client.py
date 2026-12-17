@@ -85,6 +85,29 @@ def build_strict_json_schema(response_model: type[BaseModel]) -> dict[str, Any]:
     return schema
 
 
+def extract_opencode_json_text(raw_stdout: str) -> str:
+    """Extract concatenated assistant text from `opencode run --format json` NDJSON output."""
+    chunks: list[str] = []
+    for line in raw_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        part = event.get("part")
+        if event.get("type") == "text" and isinstance(part, dict) and isinstance(part.get("text"), str):
+            chunks.append(part["text"])
+        elif isinstance(event.get("text"), str):
+            chunks.append(event["text"])
+        elif isinstance(event.get("content"), str) and event.get("role") == "assistant":
+            chunks.append(event["content"])
+    return "".join(chunks).strip() if chunks else raw_stdout.strip()
+
+
 class AsyncLLMClient:
     """Provider-agnostic async client supporting HTTP APIs and `codex exec` CLI."""
 
@@ -106,6 +129,13 @@ class AsyncLLMClient:
                 headers["HTTP-Referer"] = self.config.openrouter_site_url
             if self.config.openrouter_app_name:
                 headers["X-Title"] = self.config.openrouter_app_name
+        elif self.config.llm_backend == LLMBackend.OPENCODE_ZEN:
+            api_key = (
+                self.config.opencode_api_key
+                or os.environ.get("OPENCODE_API_KEY", "")
+                or self.config.llm_api_key
+            )
+            base_url = self.config.opencode_zen_base_url.rstrip("/")
         else:
             api_key = self.config.llm_api_key
             base_url = self.config.llm_base_url.rstrip("/")
@@ -115,7 +145,11 @@ class AsyncLLMClient:
         return base_url, api_key, headers
 
     async def __aenter__(self) -> AsyncLLMClient:
-        if self.config.llm_backend in (LLMBackend.OPENAI_API, LLMBackend.OPENROUTER):
+        if self.config.llm_backend in (
+            LLMBackend.OPENAI_API,
+            LLMBackend.OPENROUTER,
+            LLMBackend.OPENCODE_ZEN,
+        ):
             base_url, _, headers = self._resolve_http_endpoint()
             self._client = httpx.AsyncClient(
                 base_url=base_url,
@@ -149,6 +183,13 @@ class AsyncLLMClient:
                 response_model=response_model,
                 reasoning_effort=reasoning_effort,
             )
+        if self.config.llm_backend == LLMBackend.OPENCODE_CLI:
+            return await self._complete_via_opencode_cli(
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=response_model,
+            )
         return await self._complete_via_http(
             model=model,
             system_prompt=system_prompt,
@@ -158,6 +199,83 @@ class AsyncLLMClient:
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
         )
+
+    async def _complete_via_opencode_cli(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+    ) -> T:
+        opencode_bin = shutil.which(self.config.opencode_cli_bin) or self.config.opencode_cli_bin
+        if shutil.which(opencode_bin) is None and not Path(opencode_bin).is_file():
+            raise LLMClientError(
+                f"OpenCode CLI binary '{self.config.opencode_cli_bin}' not found in PATH. "
+                "Install it with `npm install -g opencode-ai` (or `curl -fsSL https://opencode.ai/install | bash`)."
+            )
+
+        schema_json = json.dumps(build_strict_json_schema(response_model), indent=2)
+        combined_prompt = (
+            f"SYSTEM INSTRUCTIONS:\n{system_prompt}\n\n"
+            f"USER TASK:\n{user_prompt}\n\n"
+            f"REQUIRED JSON SCHEMA:\n```json\n{schema_json}\n```\n\n"
+            "IMPORTANT: Do NOT call any tools, run shell commands, or read/write files. "
+            "Respond ONLY with a single raw JSON object matching the required schema."
+        )
+        env = os.environ.copy()
+        api_key = self.config.opencode_api_key or os.environ.get("OPENCODE_API_KEY", "")
+        if api_key:
+            env["OPENCODE_API_KEY"] = api_key
+
+        last_error: Exception | None = None
+        normal_attempt = 0
+        rate_limit_waits = 0
+
+        while normal_attempt < self.config.llm_max_retries:
+            cmd = [opencode_bin, "run", "--model", model, "--format", "json"]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(combined_prompt.encode("utf-8")),
+                    timeout=self.config.llm_timeout_seconds,
+                )
+                stdout_text = stdout_b.decode("utf-8", errors="replace")
+                stderr_text = stderr_b.decode("utf-8", errors="replace")
+
+                if proc.returncode != 0:
+                    combined_err = f"{stderr_text}\n{stdout_text}"
+                    if (
+                        is_rate_limit_error(combined_err)
+                        and rate_limit_waits < self.config.codex_max_rate_limit_waits
+                    ):
+                        rate_limit_waits += 1
+                        base_wait = self.config.codex_rate_limit_cooldown_seconds * rate_limit_waits
+                        cooldown = min(base_wait + random.uniform(0.0, 10.0), 600.0)
+                        await asyncio.sleep(cooldown)
+                        continue
+                    raise LLMClientError(
+                        f"opencode run failed (exit {proc.returncode}): {stderr_text[-500:]}"
+                    )
+
+                raw_content = extract_opencode_json_text(stdout_text)
+                parsed_dict = extract_json_object(raw_content)
+                return response_model.model_validate(parsed_dict)
+            except (TimeoutError, OSError, LLMClientError, ValidationError) as exc:
+                last_error = exc
+                normal_attempt += 1
+                if normal_attempt < self.config.llm_max_retries:
+                    await asyncio.sleep(min(2.0 ** (normal_attempt - 1), 16.0))
+
+        raise LLMClientError(
+            f"OpenCode CLI call failed after {self.config.llm_max_retries} attempts: {last_error}"
+        ) from last_error
 
     async def _complete_via_codex_cli(
         self,
@@ -279,13 +397,14 @@ class AsyncLLMClient:
     ) -> T:
         _, api_key, _ = self._resolve_http_endpoint()
         if not api_key:
-            env_hint = (
-                "OPENROUTER_API_KEY / GHIDRA_RE_OPENROUTER_API_KEY"
-                if self.config.llm_backend == LLMBackend.OPENROUTER
-                else "GHIDRA_RE_LLM_API_KEY"
-            )
+            if self.config.llm_backend == LLMBackend.OPENROUTER:
+                env_hint = "OPENROUTER_API_KEY / GHIDRA_RE_OPENROUTER_API_KEY"
+            elif self.config.llm_backend == LLMBackend.OPENCODE_ZEN:
+                env_hint = "OPENCODE_API_KEY / GHIDRA_RE_OPENCODE_API_KEY"
+            else:
+                env_hint = "GHIDRA_RE_LLM_API_KEY"
             raise LLMClientError(
-                f"{env_hint} is not set. Configure an API key or use --backend codex_cli."
+                f"{env_hint} is not set. Configure an API key or use --backend opencode_cli / codex_cli."
             )
 
         owns_client = self._client is None

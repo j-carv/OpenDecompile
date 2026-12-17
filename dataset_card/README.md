@@ -35,7 +35,7 @@ configs:
 
 # OpenDecompile-Reasoning
 
-> **Deterministic Verification Seal:** Zero samples in this dataset are unverified LLM outputs. Every single row was compiled from self-contained **C11, C++20, Rust 2021, or Zig 0.13** source code across `x86_64` and `aarch64` (`-O0`, `-O2`, `-O3`), stripped of all symbols (`strip --strip-all`), decompiled via **Ghidra Headless 11.2.1**, filtered through an anti-triviality complexity gate, paired with a detailed step-by-step **`reasoning_trace`** (avg ~2,880 chars/sample), and verified for **100% bit-for-bit functional equivalence** across **2,000 differential fuzzing inputs** under **AddressSanitizer + UndefinedBehaviorSanitizer** (and Rust/Zig runtime safety checks).
+> **Empirical Verification Guarantee:** Zero samples in this dataset are unverified LLM outputs. Every single row was compiled from self-contained, multi-function **C11, C++20, Rust 2021, or Zig 0.13** source code using **GCC, Clang, rustc, and Zig** across `x86_64` and `aarch64` (`-O0`, `-O1`, `-Os`, `-O2`, `-O3`), stripped of all symbols (`strip --strip-all`), decompiled via **Ghidra Headless 11.2.1**, filtered through an anti-triviality complexity gate, paired with a detailed step-by-step **`reasoning_trace`** (avg **3,085 chars/sample**), and **empirically verified for bit-for-bit functional equivalence** across **2,000 differential fuzzing inputs** under **AddressSanitizer + UndefinedBehaviorSanitizer** (and Rust/Zig runtime safety checks).
 
 ---
 
@@ -118,16 +118,19 @@ int32_t target_fn(const uint8_t *in_buf, size_t in_len,
 
 ---
 
-## Dataset Schema
+## Dataset Schema (v2 — 19 Columns)
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
-| `id` | `string` | Unique SHA-256 hash of `ghidra_pseudo_c` + `arch` + `opt_level` |
-| `source_group_id` | `string` | Unique algorithm group ID (guarantees **zero train/test leakage** across arch/opt variants) |
-| `domain` | `string` | `binary_parser`, `data_structures`, `crypto`, `math_dsp`, or `state_machine` |
+| `id` | `string` | Unique SHA-256 hash of `ghidra_pseudo_c` + `arch` + `opt_level` + `compiler` |
+| `source_group_id` | `string` | Unique algorithm group ID (guarantees **zero train/test leakage** across compiler/arch/opt variants) |
+| `domain` | `string` | One of 12 systems domains (`binary_parser`, `compression`, `crypto`, `data_structures`, `emulators_vms`, `file_formats`, `graph_algorithms`, `math_dsp`, `network_protocols`, `obfuscated_control_flow`, `os_internals`, `state_machine`) |
 | `source_lang` | `string` | Target reconstruction language (`c`, `cpp`, `rust`, or `zig`) |
+| `compiler` | `string` | Compiler toolchain used (`gcc`, `clang`, `rustc`, or `zig`) |
 | `arch` | `string` | Binary ISA (`x86_64` or `aarch64`) |
-| `opt_level` | `string` | Compiler optimization level (`-O0`, `-O2`, or `-O3`) |
+| `opt_level` | `string` | Compiler optimization level (`-O0`, `-O1`, `-Os`, `-O2`, or `-O3`) |
+| `abi_kind` | `string` | ABI contract family (`multi_fn_callgraph` with `noinline` helpers) |
+| `num_functions` | `int32` | Number of functions in the Ghidra-extracted call graph (avg **7.36**) |
 | `ghidra_pseudo_c` | `string` | Raw Ghidra Headless decompiler output from stripped `.so` |
 | `disassembly` | `string` | Relative-offset disassembly of `target_fn` and internal callees |
 | `reasoning_trace` | `string` | Step-by-step deduction of primitive types, signedness, struct layouts, compiler idioms, and control flow |
@@ -177,26 +180,28 @@ sft_train = ds["train"].map(format_for_sft)
 ---
 
 <!-- STATS:START -->
-## Quality Metrics & Distribution (v1 Verified Release: `1,195` Samples)
+## Quality Metrics & Distribution (v2 Verified Release: `1,935` Samples)
 
-- **Splits:** `train = 1,068` (89.4%) | `test = 127` (10.6%) — grouped by `source_group_id` (**307 unique algorithm groups**, **0 duplicates**, **0 train/test leakage**)
+- **Splits:** `train = 1,617` (83.6%, `9.67 MB`) | `test = 318` (16.4%, `2.02 MB`) — grouped by `source_group_id` (**240 unique algorithm groups**, **0 duplicates**, **0 train/test leakage**)
+- **Call Graph Depth:** avg **7.36 functions per sample** (`noinline` helpers — enables multi-function module decompilation)
 - **Verification Oracle:** 200 deterministic edge cases + 1,800 ChaCha8 pseudo-random inputs = **2,000 bit-for-bit verified tests per row** + `-fsanitize=address,undefined`
-- **Difficulty Tier:** `hard`: **1,157 (96.8%)** | `medium`: **38 (3.2%)**
-- **Reasoning Trace Depth:** 100% populated — **min 1,277 chars · avg 2,870 chars · max 5,455 chars** per sample
+- **Difficulty Tier:** `hard`: **1,911 (98.8%)** | `medium`: **24 (1.2%)**
+- **Reasoning Trace Depth:** 100% populated — **min 1,429 chars · avg 3,085 chars · max 5,971 chars** per sample
 
 | Dimension | Distribution |
 | :--- | :--- |
-| **Architectures** | `aarch64`: **627** (52.5%) · `x86_64`: **568** (47.5%) |
-| **Optimization Levels** | `-O0`: **440** (36.8%) · `-O3`: **390** (32.6%) · `-O2`: **365** (30.5%) |
-| **Languages** | `c`: **572** (47.9%) · `cpp`: **404** (33.8%) · `rust`: **135** (11.3%) · `zig`: **84** (7.0%) |
-| **Domains** | `binary_parser`: **297** · `math_dsp`: **276** · `data_structures`: **253** · `state_machine`: **185** · `crypto`: **184** |
-| **Fuzzer Pass Rate (pipeline)** | ~**64.3%** of reconstructed candidates pass 2,000/2,000 differential tests + ASan/UBSan; all failing candidates are discarded |
+| **Compilers** | `gcc`: **1,132** (58.5%) · `clang`: **522** (27.0%) · `rustc`: **144** (7.4%) · `zig`: **137** (7.1%) |
+| **Languages** | `c`: **897** (46.4%) · `cpp`: **757** (39.1%) · `rust`: **144** (7.4%) · `zig`: **137** (7.1%) |
+| **Architectures** | `x86_64`: **1,237** (63.9%) · `aarch64`: **698** (36.1%) |
+| **Optimization Levels** | `-O0`: **443** · `-O1`: **386** · `-O2`: **376** · `-O3`: **371** · `-Os`: **359** |
+| **Domains (12/12)** | `compression`: **238** · `data_structures`: **225** · `graph_algorithms`: **222** · `binary_parser`: **205** · `math_dsp`: **202** · `os_internals`: **190** · `obfuscated_control_flow`: **145** · `emulators_vms`: **126** · `crypto`: **113** · `network_protocols`: **100** · `file_formats`: **85** · `state_machine`: **84** |
 <!-- STATS:END -->
 
 ---
 
 ## Known Limitations
 
-- **Self-contained ABI scope:** Samples implement pure, deterministic buffer-processing functions (`target_fn(in_buf, in_len, out_buf, out_len)`) rather than full multi-binary applications with complex OS syscalls, networking, or GUI frameworks.
-- **No commercial obfuscation:** Binaries are compiled with standard Clang/GCC/Rustc/Zig toolchains and stripped (`strip --strip-all`); commercial packers, anti-tamper protections, and VM-based obfuscators (e.g., VMProtect, Themida) are out of scope.
+- **Empirical vs. formal equivalence:** 2,000 differential fuzzing inputs + ASan/UBSan provide strong empirical verification and catch subtle logic/memory bugs, though they do not constitute a formal mathematical (SMT) equivalence proof over all possible inputs.
+- **Self-contained ABI scope:** Samples implement deterministic, sandboxed multi-function modules adhering to `target_fn(in_buf, in_len, out_buf, out_len)` rather than full multi-binary applications with live OS syscalls or networking. (Pure synthetic generation is an intentional design choice to guarantee **0% contamination** with public open-source codebases and a clean Apache-2.0 license.)
+- **No commercial packers:** Binaries are stripped (`strip --strip-all`) and include an `obfuscated_control_flow` domain, while commercial anti-tamper/VM packers (e.g., VMProtect, Themida) remain out of scope.
 - **Iterative growth:** This dataset is actively expanding via the open, resumable [`OpenDecompile`](https://github.com/j-carv/OpenDecompile) pipeline toward 20,000+ verified samples.

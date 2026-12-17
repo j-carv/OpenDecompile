@@ -91,6 +91,9 @@ ENV VIRTUAL_ENV=/opt/venv
 RUN python3 -m venv "${VIRTUAL_ENV}"
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
+# Install OpenCode CLI for free-tier and OpenCode Zen headless generation
+RUN npm install -g opencode-ai && npm cache clean --force
+
 WORKDIR /workspace
 
 # Install Python dependencies first for better Docker layer caching

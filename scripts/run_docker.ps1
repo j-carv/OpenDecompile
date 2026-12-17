@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("codex_cli", "openrouter", "openai_api")]
+    [ValidateSet("codex_cli", "openrouter", "openai_api", "opencode_cli", "opencode_zen")]
     [string]$Backend,
     [string]$Config,
     [int]$NumSamples,
@@ -13,8 +13,10 @@ param(
     [string]$GeneratorEffort,
     [string]$ReconstructorEffort,
     [string]$OpenRouterApiKey = $env:OPENROUTER_API_KEY,
+    [string]$OpenCodeApiKey = $env:OPENCODE_API_KEY,
     [string]$LlmApiKey = $env:GHIDRA_RE_LLM_API_KEY,
     [string]$LlmBaseUrl = $env:GHIDRA_RE_LLM_BASE_URL,
+    [string]$OutputDir = "output",
     [switch]$RetryFailed,
     [switch]$ExportOnly,
     [switch]$DryRun,
@@ -24,7 +26,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$OutDir = Join-Path (Get-Location) "output"
+$OutDir = Join-Path (Get-Location) $OutputDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $ArgsList = @(
@@ -58,9 +60,27 @@ elseif ($Backend -eq "openrouter") {
         throw "Set OPENROUTER_API_KEY in .env/environment or pass -OpenRouterApiKey 'sk-or-v1-...'"
     }
 }
+elseif ($Backend -eq "opencode_cli") {
+    $OcData = Join-Path $env:USERPROFILE ".local\share\opencode"
+    $OcCfg = Join-Path $env:USERPROFILE ".config\opencode"
+    if (Test-Path $OcData) {
+        $ArgsList += @("-v", "${OcData}:/root/.local/share/opencode")
+    }
+    if (Test-Path $OcCfg) {
+        $ArgsList += @("-v", "${OcCfg}:/root/.config/opencode:ro")
+    }
+}
+elseif ($Backend -eq "opencode_zen") {
+    if (-not $ExportOnly -and -not $DryRun -and -not $OpenCodeApiKey -and -not (Test-Path $EnvFile)) {
+        throw "Set OPENCODE_API_KEY in .env/environment or pass -OpenCodeApiKey '...'"
+    }
+}
 
 if ($OpenRouterApiKey) {
     $ArgsList += @("-e", "OPENROUTER_API_KEY=$OpenRouterApiKey")
+}
+if ($OpenCodeApiKey) {
+    $ArgsList += @("-e", "OPENCODE_API_KEY=$OpenCodeApiKey")
 }
 if ($LlmApiKey) {
     $ArgsList += @("-e", "GHIDRA_RE_LLM_API_KEY=$LlmApiKey")

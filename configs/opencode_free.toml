@@ -1,0 +1,19 @@
+# OpenCode CLI free-tier preset (uses `opencode run --format json` without a paid API key).
+# Usage:
+#   .\scripts\run_docker.ps1 -Config configs/opencode_free.toml -OutputDir output_v2
+# Run `opencode models` to see currently available free-tier models (e.g. opencode/big-pickle, opencode/mimo-v2-flash-free).
+
+llm_backend = "opencode_cli"
+generator_model = "opencode/big-pickle"
+reconstructor_model = "opencode/big-pickle"
+llm_timeout_seconds = 240.0
+
+num_samples = 2000
+langs = ["c", "cpp", "rust", "zig"]
+archs = ["x86_64", "aarch64"]
+opt_levels = ["O0", "O1", "Os", "O2", "O3"]
+
+# Keep concurrency moderate to stay comfortably within free-tier rate limits
+llm_workers = 4
+cpu_workers = 3
+min_free_disk_gb = 5.0

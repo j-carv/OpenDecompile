@@ -398,7 +398,12 @@ def test_load_config_errors_and_starter_presets(tmp_path: Path) -> None:
 
     repo_root = Path(__file__).resolve().parent.parent
     presets = sorted((repo_root / "configs").glob("*.toml"))
-    assert {p.name for p in presets} == {"full.toml", "local_ollama.toml", "smoke.toml"}
+    assert {p.name for p in presets} == {
+        "full.toml",
+        "local_ollama.toml",
+        "opencode_free.toml",
+        "smoke.toml",
+    }
     for preset in presets:
         loaded = load_config(preset, env_file=None)
         assert loaded.num_samples >= 1
@@ -883,3 +888,32 @@ def test_corpus_obfuscation_decompilers_leaderboard_grpo_and_playground(tmp_path
         json={"filename": "test.exe", "content_b64": base64.b64encode(b"MZ\x90\x00").decode()},
     )
     assert resp.status_code == 403
+
+
+def test_opencode_cli_ndjson_and_zen_endpoint() -> None:
+    from src.llm_client import extract_opencode_json_text
+
+    ndjson = "\n".join(
+        [
+            '{"type":"step_start","part":{}}',
+            '{"type":"text","part":{"text":"{\\"title\\": \\"demo\\", "}}',
+            '{"type":"text","part":{"text":"\\"summary\\": \\"ok\\"}"}}',
+            '{"type":"step_finish","part":{}}',
+        ]
+    )
+    extracted = extract_opencode_json_text(ndjson)
+    assert extract_json_object(extracted) == {"title": "demo", "summary": "ok"}
+
+    # Plain JSON fallback
+    assert extract_opencode_json_text('{"a": 1}') == '{"a": 1}'
+
+    # OpenCode Zen HTTP endpoint resolution
+    cfg = PipelineConfig(
+        llm_backend=LLMBackend.OPENCODE_ZEN,
+        opencode_api_key="oc-zen-test-key",
+    )
+    client = AsyncLLMClient(cfg)
+    base_url, api_key, headers = client._resolve_http_endpoint()
+    assert base_url == "https://opencode.ai/zen/v1"
+    assert api_key == "oc-zen-test-key"
+    assert headers["Authorization"] == "Bearer oc-zen-test-key"

@@ -85,6 +85,8 @@ class LLMBackend(StrEnum):
     OPENAI_API = "openai_api"
     OPENROUTER = "openrouter"
     CODEX_CLI = "codex_cli"
+    OPENCODE_CLI = "opencode_cli"
+    OPENCODE_ZEN = "opencode_zen"
 
 
 class DecompilerBackend(StrEnum):
@@ -257,14 +259,31 @@ class PipelineConfig(BaseSettings):
         description="Maximum depth of internal helper functions to decompile alongside target_fn.",
     )
 
-    # LLM backend settings (OpenAI-compatible API, OpenRouter, or authenticated Codex CLI)
+    # LLM backend settings (OpenAI-compatible API, OpenRouter, Codex CLI, or OpenCode CLI/Zen)
     llm_backend: LLMBackend = Field(
         default=LLMBackend.OPENAI_API,
-        description="LLM backend: 'openai_api', 'openrouter', or 'codex_cli'.",
+        description="LLM backend: 'openai_api', 'openrouter', 'codex_cli', 'opencode_cli', or 'opencode_zen'.",
     )
     codex_cli_bin: str = Field(
         default="codex",
         description="Path or binary name of the OpenAI Codex CLI executable.",
+    )
+    opencode_cli_bin: str = Field(
+        default="opencode",
+        description="Path or binary name of the OpenCode CLI executable.",
+    )
+    opencode_zen_base_url: str = Field(
+        default="https://opencode.ai/zen/v1",
+        description="Base URL for OpenCode Zen OpenAI-compatible chat completions API.",
+    )
+    opencode_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "opencode_api_key",
+            "GHIDRA_RE_OPENCODE_API_KEY",
+            "OPENCODE_API_KEY",
+        ),
+        description="Optional OpenCode Zen API key (free-tier CLI models work without a paid key).",
     )
     llm_base_url: str = Field(
         default="https://api.openai.com/v1",

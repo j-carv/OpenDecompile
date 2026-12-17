@@ -7,15 +7,18 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field, field_validator
 
+_R = TypeVar("_R")
 PARQUET_SCHEMA = pa.schema(
     [
         pa.field("id", pa.string(), nullable=False),
@@ -272,11 +275,25 @@ class CheckpointStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
+
+    def _run_with_retry(self, fn: Callable[[sqlite3.Connection], _R], retries: int = 8) -> _R:
+        """Retry transient SQLite lock/disk I/O errors (e.g. OneDrive sync or Docker 9p mounts)."""
+        last_exc: sqlite3.OperationalError | None = None
+        for attempt in range(retries):
+            try:
+                with self._connect() as conn:
+                    return fn(conn)
+            except sqlite3.OperationalError as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(min(0.25 * (2**attempt), 8.0))
+        assert last_exc is not None
+        raise last_exc
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -334,7 +351,8 @@ class CheckpointStore:
     ) -> None:
         """Persist generated canonical source code for reuse across arch/opt variants."""
         now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+
+        def _op(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
                 INSERT INTO source_cache (
@@ -345,6 +363,8 @@ class CheckpointStore:
                 """,
                 (source_group_id, domain, source_lang, source_code, now),
             )
+
+        self._run_with_retry(_op)
 
     def get_status(self, job_key: str) -> str | None:
         """Return the checkpoint status for job_key, or None if not yet recorded."""
@@ -395,7 +415,9 @@ class CheckpointStore:
     def record_success(self, job_key: str, record: DatasetRecord) -> None:
         """Persist a verified DatasetRecord for job_key."""
         now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+        payload = record.model_dump_json()
+
+        def _op(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
                 INSERT INTO pipeline_runs (
@@ -416,10 +438,12 @@ class CheckpointStore:
                     record.source_lang,
                     record.arch,
                     record.opt_level,
-                    record.model_dump_json(),
+                    payload,
                     now,
                 ),
             )
+
+        self._run_with_retry(_op)
 
     def record_failure(
         self,
@@ -434,7 +458,8 @@ class CheckpointStore:
     ) -> None:
         """Persist a failed pipeline attempt with its stage and diagnostic reason."""
         now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+
+        def _op(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
                 INSERT INTO pipeline_runs (
@@ -451,6 +476,8 @@ class CheckpointStore:
                 """,
                 (job_key, domain, source_lang, arch, opt_level, stage, message[:2000], now),
             )
+
+        self._run_with_retry(_op)
 
     def load_verified_records(self) -> list[DatasetRecord]:
         """Load all verified DatasetRecord entries from the checkpoint database."""

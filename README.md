@@ -34,7 +34,7 @@ OpenDecompile/
 │   │   ├── FastPreAnalysis.py       # Disables unnecessary analyzers on stripped .so binaries
 │   │   └── ExportDecomp.py          # Jython 2.7 script extracting pseudo-C + relative disassembly
 │   ├── llm_client.py                # Async client supporting OpenAI-compatible APIs & Codex CLI
-│   ├── generator.py                 # Diverse 5-domain source generator
+│   ├── generator.py                 # Diverse 12-domain source generator
 │   ├── reconstructor.py             # Reasoning trace + clean code reconstructor
 │   ├── fuzzer_oracle.py             # 2,000-case ChaCha8 differential fuzzer + ASan/UBSan harness
 │   └── exporter.py                  # SQLite checkpoints, deduplication, Parquet export & HF Hub upload
@@ -52,7 +52,7 @@ OpenDecompile/
 
 ## Quickstart (Docker)
 
-### 1. Build & Run Full Test Suite (14 tests)
+### 1. Build & Run Full Test Suite (16 tests)
 
 ```bash
 docker build -f docker/Dockerfile -t ghidra-re-dataset .
@@ -112,16 +112,6 @@ docker run --rm --cpus 4 --memory 8g \
     --cpu-workers 3 \
     --output-dir /workspace/output
 ```
-<<<<<<< HEAD
-
-### 3. Run Pipeline via Codex CLI (Windows PowerShell)
-
-```powershell
-.\scripts\run_docker.ps1 -NumSamples 6000 -LlmWorkers 20 -CpuWorkers 3
-# Export Parquet snapshot from SQLite checkpoints at any time:
-.\scripts\run_docker.ps1 -ExportOnly
-```
-
 ## Contributing
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our
@@ -131,5 +121,3 @@ security vulnerability, see [SECURITY.md](SECURITY.md).
 ## License
 
 Released under the [Apache License 2.0](LICENSE).
-=======
->>>>>>> 41db7e1 (feat: add first-class OpenRouter backend and update repo name to OpenDecompile)

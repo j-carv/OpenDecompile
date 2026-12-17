@@ -280,6 +280,11 @@ class CheckpointStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            check = conn.execute("PRAGMA quick_check").fetchone()
+            if check is None or str(check[0]).lower() != "ok":
+                raise sqlite3.DatabaseError(
+                    f"Checkpoint DB failed integrity check ({self.db_path}): {check[0] if check else 'unknown'}"
+                )
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """

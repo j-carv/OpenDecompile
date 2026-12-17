@@ -153,7 +153,11 @@ class PipelineConfig(BaseSettings):
     )
     abi_kind: AbiKind = Field(
         default=AbiKind.MULTI_FN_CALLGRAPH,
-        description="ABI contract family for generated target_fn modules.",
+        description="Default ABI contract family for generated target_fn modules.",
+    )
+    abi_kinds: Annotated[list[AbiKind], NoDecode] | None = Field(
+        default=None,
+        description="Optional list of ABI families to mix across sources (overrides abi_kind).",
     )
     workers: int = Field(
         default=8,
@@ -348,9 +352,11 @@ class PipelineConfig(BaseSettings):
     fuzz_batch_timeout_seconds: float = Field(default=30.0, gt=1.0)
     fuzz_memory_limit_mb: int = Field(default=512, ge=64)
 
-    @field_validator("domains", "langs", "archs", mode="before")
+    @field_validator("domains", "langs", "archs", "abi_kinds", mode="before")
     @classmethod
     def _coerce_list_fields(cls, value: Any) -> Any:
+        if value is None:
+            return None
         return _parse_list_value(value)
 
     @field_validator("opt_levels", mode="before")
@@ -370,6 +376,11 @@ class PipelineConfig(BaseSettings):
     def total_fuzz_cases(self) -> int:
         """Total number of fuzzing test cases (deterministic + random)."""
         return self.fuzz_deterministic_cases + self.fuzz_random_cases
+
+    @property
+    def resolved_abi_kinds(self) -> list[AbiKind]:
+        """Effective list of ABI kinds to cycle through during job planning."""
+        return list(self.abi_kinds) if self.abi_kinds else [self.abi_kind]
 
     @property
     def resolved_llm_workers(self) -> int:
@@ -408,7 +419,7 @@ class PipelineConfig(BaseSettings):
             ("Languages", ", ".join(lang.value for lang in self.langs)),
             ("Architectures", ", ".join(a.value for a in self.archs)),
             ("Opt Levels", ", ".join(o.value for o in self.opt_levels)),
-            ("ABI Kind", self.abi_kind.value),
+            ("ABI Kind(s)", ", ".join(a.value for a in self.resolved_abi_kinds)),
             (
                 "Workers (LLM / CPU)",
                 f"{self.resolved_llm_workers} / {self.resolved_cpu_workers} (base={self.workers})",

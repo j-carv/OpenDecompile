@@ -187,6 +187,17 @@ async def execute_job(
     cpu_semaphore: asyncio.Semaphore,
 ) -> None:
     """Run the full generate (cached per source_group_id) -> compile -> ghidra -> reconstruct -> fuzz cycle."""
+
+    def _mark_stage(stage: str) -> None:
+        store.record_running(
+            job_key=job.job_key,
+            domain=job.domain.value,
+            source_lang=job.source_lang.value,
+            arch=job.arch.value,
+            opt_level=job.opt_level.value,
+            stage=stage,
+        )
+
     # Stage 1: Canonical Source Generation (reused across all arch x opt variants)
     async with lock:
         group_lock = source_locks.setdefault(job.source_group_id, asyncio.Lock())
@@ -194,6 +205,7 @@ async def execute_job(
     async with group_lock:
         source_code = store.get_cached_source(job.source_group_id)
         if source_code is None:
+            _mark_stage("generate")
             try:
                 async with llm_semaphore:
                     generated = await generator.generate(
@@ -228,6 +240,7 @@ async def execute_job(
 
         # Stage 2 & 3: Compile + Strip + Ghidra Headless (bounded by cpu_semaphore)
         async with cpu_semaphore:
+            _mark_stage("compile")
             try:
                 artifact = await asyncio.to_thread(
                     compile_source_to_so,
@@ -253,6 +266,7 @@ async def execute_job(
                     metrics.failed_compile += 1
                 return
 
+            _mark_stage("ghidra")
             try:
                 decomp = await asyncio.to_thread(
                     ghidra_runner.decompile_function,
@@ -290,6 +304,7 @@ async def execute_job(
             return
 
         # Stage 4: Semantic Reconstruction & Reasoning Trace (bounded by llm_semaphore)
+        _mark_stage("reconstruct")
         try:
             async with llm_semaphore:
                 reconstructed = await reconstructor.reconstruct(
@@ -314,6 +329,7 @@ async def execute_job(
 
         # Stage 5: Differential Fuzzing Oracle (bounded by cpu_semaphore)
         async with cpu_semaphore:
+            _mark_stage("fuzz")
             fuzz_result = await asyncio.to_thread(
                 fuzzer_oracle.verify,
                 artifact.unstripped_so,

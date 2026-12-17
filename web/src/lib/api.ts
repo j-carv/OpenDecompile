@@ -1,0 +1,138 @@
+export interface BreakdownRow {
+  name: string;
+  verified: number;
+  failed: number;
+}
+
+export interface RecentRun {
+  job_key: string;
+  domain: string;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  status: "verified" | "failed" | string;
+  error_stage: string | null;
+  updated_at: string;
+}
+
+export interface ActiveRun {
+  job_key: string;
+  domain: string;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  current_stage: string | null;
+  updated_at: string;
+}
+
+export interface OverviewData {
+  db_exists: boolean;
+  output_dir: string;
+  free_disk_gb: number | null;
+  running: number;
+  verified: number;
+  failed: number;
+  total: number;
+  cached_sources: number;
+  fuzz_pass_rate: number | null;
+  last_updated: string | null;
+  stages: Record<string, number>;
+  by_lang: BreakdownRow[];
+  by_arch: BreakdownRow[];
+  by_opt: BreakdownRow[];
+  active: ActiveRun[];
+  recent: RecentRun[];
+}
+
+export interface SampleSummary {
+  job_key: string;
+  domain: string;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  updated_at: string;
+  compiler: string | null;
+  difficulty: string | null;
+  disasm_instructions: number | null;
+  branch_count: number | null;
+  fuzz_tests_passed: number | null;
+  asan_ubsan_clean: boolean | null;
+  num_functions: number | null;
+}
+
+export interface SampleDetail extends SampleSummary {
+  id: string;
+  source_group_id: string;
+  abi_kind?: string;
+  ghidra_pseudo_c: string;
+  disassembly: string;
+  reasoning_trace: string;
+  reconstructed_code: string;
+  original_code: string;
+}
+
+export interface FailureItem {
+  job_key: string;
+  domain: string;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  error_stage: string | null;
+  error_message: string | null;
+  updated_at: string;
+}
+
+export interface PaginatedResponse<T> {
+  db_exists: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  items: T[];
+  facets: {
+    source_lang: string[];
+    arch: string[];
+    opt_level: string[];
+    domain: string[];
+    error_stage?: string[];
+  };
+}
+
+export interface ListQuery {
+  lang?: string;
+  arch?: string;
+  opt_level?: string;
+  domain?: string;
+  stage?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+function buildParams(query: ListQuery): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== null && value !== "") {
+      params.set(key, String(value));
+    }
+  }
+  const s = params.toString();
+  return s ? `?${s}` : "";
+}
+
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`Request failed (${res.status}): ${res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  overview: (signal?: AbortSignal) => fetchJson<OverviewData>("/api/overview", signal),
+  samples: (query: ListQuery, signal?: AbortSignal) =>
+    fetchJson<PaginatedResponse<SampleSummary>>(`/api/samples${buildParams(query)}`, signal),
+  sampleDetail: (jobKey: string, signal?: AbortSignal) =>
+    fetchJson<SampleDetail>(`/api/samples/${encodeURIComponent(jobKey)}`, signal),
+  failures: (query: ListQuery, signal?: AbortSignal) =>
+    fetchJson<PaginatedResponse<FailureItem>>(`/api/failures${buildParams(query)}`, signal),
+};

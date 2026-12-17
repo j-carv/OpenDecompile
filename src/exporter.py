@@ -266,8 +266,10 @@ class CheckpointStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
         return conn
 
     def _init_schema(self) -> None:
@@ -281,6 +283,7 @@ class CheckpointStore:
                     arch TEXT NOT NULL,
                     opt_level TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    current_stage TEXT,
                     error_stage TEXT,
                     error_message TEXT,
                     record_json TEXT,
@@ -296,6 +299,9 @@ class CheckpointStore:
                 );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_runs)")}
+            if "current_stage" not in cols:
+                conn.execute("ALTER TABLE pipeline_runs ADD COLUMN current_stage TEXT")
 
     def get_cached_source(self, source_group_id: str) -> str | None:
         """Return cached canonical source code for source_group_id, if already generated."""
@@ -337,6 +343,37 @@ class CheckpointStore:
             ).fetchone()
             return str(row["status"]) if row is not None else None
 
+    def record_running(
+        self,
+        *,
+        job_key: str,
+        domain: str,
+        source_lang: str,
+        arch: str,
+        opt_level: str,
+        stage: str,
+    ) -> None:
+        """Record an in-flight pipeline stage without ever overwriting a verified job."""
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pipeline_runs (
+                    job_key, domain, source_lang, arch, opt_level,
+                    status, current_stage, error_stage, error_message, record_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, NULL, NULL, NULL, ?)
+                ON CONFLICT(job_key) DO UPDATE SET
+                    status = 'running',
+                    current_stage = excluded.current_stage,
+                    error_stage = NULL,
+                    error_message = NULL,
+                    record_json = NULL,
+                    updated_at = excluded.updated_at
+                WHERE pipeline_runs.status != 'verified'
+                """,
+                (job_key, domain, source_lang, arch, opt_level, stage, now),
+            )
+
     def record_success(self, job_key: str, record: DatasetRecord) -> None:
         """Persist a verified DatasetRecord for job_key."""
         now = datetime.now(UTC).isoformat()
@@ -345,10 +382,11 @@ class CheckpointStore:
                 """
                 INSERT INTO pipeline_runs (
                     job_key, domain, source_lang, arch, opt_level,
-                    status, error_stage, error_message, record_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'verified', NULL, NULL, ?, ?)
+                    status, current_stage, error_stage, error_message, record_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'verified', NULL, NULL, NULL, ?, ?)
                 ON CONFLICT(job_key) DO UPDATE SET
                     status = 'verified',
+                    current_stage = NULL,
                     error_stage = NULL,
                     error_message = NULL,
                     record_json = excluded.record_json,
@@ -383,10 +421,11 @@ class CheckpointStore:
                 """
                 INSERT INTO pipeline_runs (
                     job_key, domain, source_lang, arch, opt_level,
-                    status, error_stage, error_message, record_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, NULL, ?)
+                    status, current_stage, error_stage, error_message, record_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'failed', NULL, ?, ?, NULL, ?)
                 ON CONFLICT(job_key) DO UPDATE SET
                     status = 'failed',
+                    current_stage = NULL,
                     error_stage = excluded.error_stage,
                     error_message = excluded.error_message,
                     record_json = NULL,

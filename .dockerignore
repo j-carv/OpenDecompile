@@ -8,5 +8,6 @@ __pycache__
 venv
 dist
 build
+.env
 output
 *.parquet

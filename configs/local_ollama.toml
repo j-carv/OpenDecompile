@@ -1,0 +1,20 @@
+# Local Ollama (or any OpenAI-compatible local server) preset.
+# Usage: docker compose run --rm pipeline --config configs/local_ollama.toml
+# Make sure GHIDRA_RE_LLM_API_KEY (e.g. "ollama") is set in .env or environment.
+
+llm_backend = "openai_api"
+llm_base_url = "http://host.docker.internal:11434/v1"
+generator_model = "qwen2.5-coder:14b"
+reconstructor_model = "qwen2.5-coder:14b"
+generator_reasoning_effort = "none"
+reconstructor_reasoning_effort = "none"
+llm_timeout_seconds = 300.0
+
+num_samples = 50
+langs = ["c", "cpp"]
+archs = ["x86_64"]
+opt_levels = ["O0", "O2", "O3"]
+
+# Keep concurrency modest so local GPU/CPU isn't saturated
+llm_workers = 2
+cpu_workers = 2

@@ -3,29 +3,11 @@
 from __future__ import annotations
 
 import re
-from enum import StrEnum
+
 from pydantic import BaseModel, Field
 
-from src.config import AbiKind, PipelineConfig, SourceLang
+from src.config import AbiKind, Domain, PipelineConfig, SourceLang
 from src.llm_client import AsyncLLMClient
-
-
-class Domain(StrEnum):
-    """12 algorithmic & systems domains to prevent overfitting and cover real-world RE."""
-
-    BINARY_PARSER = "binary_parser"
-    DATA_STRUCTURES = "data_structures"
-    CRYPTO = "crypto"
-    MATH_DSP = "math_dsp"
-    STATE_MACHINE = "state_machine"
-    COMPRESSION = "compression"
-    GRAPH_ALGORITHMS = "graph_algorithms"
-    NETWORK_PROTOCOLS = "network_protocols"
-    FILE_FORMATS = "file_formats"
-    EMULATORS_VMS = "emulators_vms"
-    OS_INTERNALS = "os_internals"
-    OBFUSCATED_CONTROL_FLOW = "obfuscated_control_flow"
-
 
 DOMAIN_TOPICS: dict[Domain, tuple[str, ...]] = {
     Domain.BINARY_PARSER: (

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 DEFAULT_OUTPUT_DIR = Path(os.environ.get("GHIDRA_RE_OUTPUT_DIR", "output"))
 DEFAULT_WEB_DIST = Path(
@@ -557,13 +560,42 @@ def query_failures(
         conn.close()
 
 
+class PlaygroundRequest(BaseModel):
+    """Static binary analysis request for the opt-in Bring Your Own Binary Playground."""
+
+    filename: str
+    content_b64: str
+    entry_offset: int = 0
+    source_lang: str = "c"
+    arch: str = "x86_64"
+    opt_level: str = "-O2"
+    run_llm: bool = False
+
+
+def _detect_binary_format(data: bytes) -> str:
+    if data.startswith(b"MZ"):
+        return "PE (.exe/.dll)"
+    if data.startswith(b"\x7fELF"):
+        return "ELF (.so/.o/bin)"
+    if data[:4] in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+        return "Mach-O"
+    return "Raw/Unknown"
+
+
 def create_app(
     output_dir: Path | None = None,
     web_dist: Path | None = None,
+    *,
+    enable_playground: bool | None = None,
 ) -> FastAPI:
     """Create the decoupled FastAPI application serving read-only API + static WebUI."""
     resolved_output = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
     resolved_dist = Path(web_dist) if web_dist is not None else DEFAULT_WEB_DIST
+    playground_enabled = (
+        enable_playground
+        if enable_playground is not None
+        else os.environ.get("OPENDECOMPILE_ENABLE_PLAYGROUND", "").lower() in ("1", "true", "yes")
+    )
 
     app = FastAPI(
         title="OpenDecompile UI",
@@ -575,7 +607,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-        allow_methods=["GET"],
+        allow_methods=["GET", "POST"],
         allow_headers=["*"],
     )
 
@@ -653,6 +685,87 @@ def create_app(
             q=q,
         )
 
+    @app.get("/api/playground/status")
+    def playground_status() -> dict[str, Any]:
+        from src.config import PipelineConfig
+
+        cfg = PipelineConfig()
+        ghidra_ok = cfg.analyze_headless_path.is_file() and os.access(
+            cfg.analyze_headless_path, os.X_OK
+        )
+        return {
+            "enabled": playground_enabled,
+            "ghidra_available": ghidra_ok,
+            "supported_formats": [".exe", ".dll", ".so", ".o", ".elf", ".bin"],
+        }
+
+    @app.post("/api/playground/analyze")
+    async def playground_analyze(req: PlaygroundRequest) -> dict[str, Any]:
+        if not playground_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail="Playground is disabled. Start ui_server with --enable-playground or OPENDECOMPILE_ENABLE_PLAYGROUND=1.",
+            )
+        try:
+            raw_bytes = base64.b64decode(req.content_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded binary is empty.")
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
+
+        from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
+        from src.decompiler_backends import create_decompiler
+        from src.ghidra_runner import GhidraError
+
+        cfg = PipelineConfig()
+        fmt = _detect_binary_format(raw_bytes)
+        safe_name = Path(req.filename).name or "sample.bin"
+
+        with tempfile.TemporaryDirectory(prefix="od_play_") as tmp_str:
+            bin_path = Path(tmp_str) / safe_name
+            bin_path.write_bytes(raw_bytes)
+            decompiler = create_decompiler(cfg)
+            try:
+                decomp = await asyncio.to_thread(
+                    decompiler.decompile_function,
+                    bin_path,
+                    req.entry_offset,
+                )
+            except (GhidraError, RuntimeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        result: dict[str, Any] = {
+            "filename": safe_name,
+            "format": fmt,
+            "size_bytes": len(raw_bytes),
+            "decompiled_c": decomp.decompiled_c,
+            "disassembly": decomp.disassembly,
+            "elapsed_seconds": round(decomp.elapsed_seconds, 2),
+            "reasoning_trace": None,
+            "reconstructed_code": None,
+        }
+        if req.run_llm:
+            from src.llm_client import AsyncLLMClient, LLMClientError
+            from src.reconstructor import CodeReconstructor
+
+            try:
+                async with AsyncLLMClient(cfg) as llm_client:
+                    reconstructor = CodeReconstructor(llm_client, cfg)
+                    recon = await reconstructor.reconstruct(
+                        decomp,
+                        source_lang=SourceLang(req.source_lang),
+                        arch=Architecture(req.arch),
+                        opt_level=OptLevel(req.opt_level),
+                    )
+                result["reasoning_trace"] = recon.reasoning_trace
+                result["reconstructed_code"] = recon.reconstructed_code
+            except (LLMClientError, ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=502, detail=f"LLM reconstruction failed: {exc}") from exc
+
+        return result
+
     @app.get("/api/events")
     async def events() -> StreamingResponse:
         db_path = resolved_output / "checkpoints.sqlite3"
@@ -728,9 +841,18 @@ def main() -> None:
         default=DEFAULT_WEB_DIST,
         help="Path to the built Vite frontend bundle (default: web/dist).",
     )
+    parser.add_argument(
+        "--enable-playground",
+        action="store_true",
+        help="Enable the static Bring Your Own Binary Playground (.exe/.dll/.so/.o).",
+    )
     args = parser.parse_args()
     uvicorn.run(
-        create_app(output_dir=args.output_dir, web_dist=args.web_dist),
+        create_app(
+            output_dir=args.output_dir,
+            web_dist=args.web_dist,
+            enable_playground=True if args.enable_playground else None,
+        ),
         host=args.host,
         port=args.port,
     )

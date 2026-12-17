@@ -160,6 +160,33 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface PlaygroundStatus {
+  enabled: boolean;
+  ghidra_available: boolean;
+  supported_formats: string[];
+}
+
+export interface PlaygroundAnalyzeRequest {
+  filename: string;
+  content_b64: string;
+  entry_offset: number;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  run_llm: boolean;
+}
+
+export interface PlaygroundResult {
+  filename: string;
+  format: string;
+  size_bytes: number;
+  decompiled_c: string;
+  disassembly: string;
+  elapsed_seconds: number;
+  reasoning_trace: string | null;
+  reconstructed_code: string | null;
+}
+
 export const api = {
   overview: (signal?: AbortSignal) => fetchJson<OverviewData>("/api/overview", signal),
   samples: (query: ListQuery, signal?: AbortSignal) =>
@@ -170,4 +197,24 @@ export const api = {
     fetchJson<PaginatedResponse<FailureItem>>(`/api/failures${buildParams(query)}`, signal),
   groupedFailures: (query: ListQuery, signal?: AbortSignal) =>
     fetchJson<GroupedFailuresResponse>(`/api/failures/grouped${buildParams(query)}`, signal),
+  playgroundStatus: (signal?: AbortSignal) =>
+    fetchJson<PlaygroundStatus>("/api/playground/status", signal),
+  playgroundAnalyze: async (payload: PlaygroundAnalyzeRequest): Promise<PlaygroundResult> => {
+    const res = await fetch("/api/playground/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        if (body.detail) detail = body.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return (await res.json()) as PlaygroundResult;
+  },
 };

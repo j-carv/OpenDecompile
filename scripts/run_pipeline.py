@@ -25,6 +25,7 @@ from src.config import (
     AbiKind,
     Architecture,
     CompilerToolchain,
+    DecompilerBackend,
     Domain,
     LLMBackend,
     OptLevel,
@@ -33,6 +34,9 @@ from src.config import (
     load_config,
     normalize_opt_level,
 )
+from src.corpus_seeder import load_corpus_seeds
+from src.decompiler_backends import DecompilerProtocol, create_decompiler
+from src.obfuscator import obfuscate_c_source
 from src.exporter import (
     CheckpointStore,
     DatasetRecord,
@@ -183,7 +187,7 @@ async def execute_job(
     *,
     generator: SourceGenerator,
     reconstructor: CodeReconstructor,
-    ghidra_runner: GhidraRunner,
+    ghidra_runner: DecompilerProtocol,
     fuzzer_oracle: FuzzerOracle,
     store: CheckpointStore,
     config: PipelineConfig,
@@ -245,13 +249,18 @@ async def execute_job(
     with tempfile.TemporaryDirectory(prefix=f"pipe_{job.job_key}_") as tmp_str:
         work_dir = Path(tmp_str)
 
-        # Stage 2 & 3: Compile + Strip + Ghidra Headless (bounded by cpu_semaphore)
+        # Stage 2 & 3: Compile + Strip + Headless Decompile (bounded by cpu_semaphore)
         async with cpu_semaphore:
             _mark_stage("compile")
+            compile_code = (
+                obfuscate_c_source(source_code, seed_key=job.job_key)
+                if config.enable_obfuscation and job.source_lang in (SourceLang.C, SourceLang.CPP)
+                else source_code
+            )
             try:
                 artifact = await asyncio.to_thread(
                     compile_source_to_so,
-                    source_code,
+                    compile_code,
                     work_dir / "build",
                     source_lang=job.source_lang,
                     arch=job.arch,
@@ -437,6 +446,9 @@ def build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         "export_parquet": args.export_parquet,
         "export_every": args.export_every,
         "max_repair_attempts": args.max_repair_attempts,
+        "decompiler_backend": args.decompiler,
+        "corpus_dir": args.corpus_dir,
+        "enable_obfuscation": args.obfuscate,
         "push_to_hub": args.push_to_hub,
         "hub_private": args.hub_private,
     }
@@ -633,7 +645,28 @@ async def run_pipeline(args: argparse.Namespace) -> None:
             f"[yellow]Cleared {stale_cleared} stale in-flight row(s) from a previous run.[/yellow]"
         )
 
-    ghidra_runner = GhidraRunner(config)
+    if config.corpus_dir is not None:
+        seeds = load_corpus_seeds(config.corpus_dir, langs=list(config.langs))
+        seeded = 0
+        for job in pending_jobs:
+            matching = [s for s in seeds if s.source_lang == job.source_lang]
+            if not matching:
+                continue
+            if store.get_cached_source(job.source_group_id) is None:
+                seed = matching[job.sample_index % len(matching)]
+                store.save_cached_source(
+                    source_group_id=job.source_group_id,
+                    domain=job.domain.value,
+                    source_lang=job.source_lang.value,
+                    source_code=seed.source_code,
+                )
+                seeded += 1
+        console.print(
+            f"[cyan]Corpus seeder:[/cyan] loaded {len(seeds)} file(s) from {config.corpus_dir}, "
+            f"seeded {seeded} source group(s)."
+        )
+
+    ghidra_runner = create_decompiler(config)
     fuzzer_oracle = FuzzerOracle(config)
     llm_workers = config.resolved_llm_workers
     cpu_workers = config.resolved_cpu_workers
@@ -942,6 +975,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Failure-guided self-repair retries when reconstruction fails fuzzing/ASan (0-3).",
+    )
+    parser.add_argument(
+        "--decompiler",
+        type=str,
+        default=None,
+        choices=[d.value for d in DecompilerBackend],
+        help="Headless decompiler backend: ghidra (default), radare2, or angr.",
+    )
+    parser.add_argument(
+        "--corpus-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of real-world C/C++/Rust/Zig files defining target_fn.",
+    )
+    parser.add_argument(
+        "--obfuscate",
+        action="store_true",
+        default=None,
+        help="Inject deterministic opaque predicates into C/C++ sources before compiling.",
     )
     parser.add_argument("--push-to-hub", type=str, default=None, help="Optional HF Hub repo_id.")
     parser.add_argument(

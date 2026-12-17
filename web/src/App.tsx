@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Cpu,
   FileCode2,
   HardDrive,
   PanelLeft,
@@ -15,9 +16,10 @@ import { api, type OverviewData } from "@/lib/api";
 import { cn, formatNumber } from "@/lib/utils";
 import { FailuresView } from "@/views/FailuresView";
 import { OverviewView, type SampleFilterPatch } from "@/views/OverviewView";
+import { PlaygroundView } from "@/views/PlaygroundView";
 import { SamplesView } from "@/views/SamplesView";
 
-type Route = "overview" | "samples" | "failures";
+type Route = "overview" | "samples" | "failures" | "playground";
 type StreamState = "connecting" | "live" | "paused" | "disconnected";
 
 export function App() {
@@ -141,6 +143,7 @@ export function App() {
     { id: "overview", label: "Overview", icon: Activity },
     { id: "samples", label: "Samples", icon: FileCode2, count: overview?.verified },
     { id: "failures", label: "Failures", icon: AlertTriangle, count: overview?.failed },
+    { id: "playground", label: "Playground", icon: Cpu },
   ];
 
   function openSample(jobKey: string) {
@@ -399,6 +402,7 @@ export function App() {
                 refreshTick={refreshTick}
               />
             )}
+            {route === "playground" && <PlaygroundView />}
           </div>
         </main>
       </div>

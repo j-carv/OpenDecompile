@@ -87,6 +87,14 @@ class LLMBackend(StrEnum):
     CODEX_CLI = "codex_cli"
 
 
+class DecompilerBackend(StrEnum):
+    """Supported headless decompiler backends."""
+
+    GHIDRA = "ghidra"
+    RADARE2 = "radare2"
+    ANGR = "angr"
+
+
 def normalize_opt_level(value: str | OptLevel) -> OptLevel:
     """Accept optimization levels with or without a leading dash (e.g. 'O2' or '-O2')."""
     if isinstance(value, OptLevel):
@@ -202,6 +210,18 @@ class PipelineConfig(BaseSettings):
         ge=0,
         le=3,
         description="Optional failure-guided self-repair retries when reconstruction fails fuzzing/ASan.",
+    )
+    decompiler_backend: DecompilerBackend = Field(
+        default=DecompilerBackend.GHIDRA,
+        description="Headless decompiler backend: 'ghidra' (default), 'radare2', or 'angr'.",
+    )
+    corpus_dir: Path | None = Field(
+        default=None,
+        description="Optional directory of real-world C/C++/Rust/Zig files defining target_fn to seed the pipeline.",
+    )
+    enable_obfuscation: bool = Field(
+        default=False,
+        description="Apply deterministic C/C++ opaque-predicate obfuscation before compiling.",
     )
     push_to_hub: str | None = Field(
         default=None,

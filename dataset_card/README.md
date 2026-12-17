@@ -175,20 +175,20 @@ sft_train = ds["train"].map(format_for_sft)
 
 ---
 
-## Quality Metrics & Distribution (Current Verified Snapshot: `1,122` Samples)
+## Quality Metrics & Distribution (v1 Verified Release: `1,195` Samples)
 
-- **Splits:** `train = 1,011` (90.1%) | `test = 111` (9.9%) — grouped by `source_group_id` (**0 duplicates**, **0 train/test leakage**)
+- **Splits:** `train = 1,068` (89.4%) | `test = 127` (10.6%) — grouped by `source_group_id` (**307 unique algorithm groups**, **0 duplicates**, **0 train/test leakage**)
 - **Verification Oracle:** 200 deterministic edge cases + 1,800 ChaCha8 pseudo-random inputs = **2,000 bit-for-bit verified tests per row** + `-fsanitize=address,undefined`
-- **Difficulty Tier:** `hard`: **1,023 (97.2%)** | `medium`: **29 (2.8%)**
-- **Reasoning Trace Depth:** 100% populated — **min 1,277 chars · avg 2,879 chars · max 5,455 chars** per sample
+- **Difficulty Tier:** `hard`: **1,157 (96.8%)** | `medium`: **38 (3.2%)**
+- **Reasoning Trace Depth:** 100% populated — **min 1,277 chars · avg 2,870 chars · max 5,455 chars** per sample
 
 | Dimension | Distribution |
 | :--- | :--- |
-| **Architectures** | `aarch64`: **549** (52.2%) · `x86_64`: **503** (47.8%) |
-| **Optimization Levels** | `-O0`: **388** (36.9%) · `-O3`: **344** (32.7%) · `-O2`: **320** (30.4%) |
-| **Languages** | `c`: **510** (48.5%) · `cpp`: **353** (33.6%) · `rust`: **121** (11.5%) · `zig`: **68** (6.5%) |
-| **Domains** | `binary_parser`: **261** · `math_dsp`: **243** · `data_structures`: **227** · `crypto`: **166** · `state_machine`: **155** |
-| **Fuzzer Pass Rate (pipeline)** | ~**64.5%** of reconstructed candidates pass 2,000/2,000 differential tests + ASan/UBSan; all failing candidates are discarded |
+| **Architectures** | `aarch64`: **627** (52.5%) · `x86_64`: **568** (47.5%) |
+| **Optimization Levels** | `-O0`: **440** (36.8%) · `-O3`: **390** (32.6%) · `-O2`: **365** (30.5%) |
+| **Languages** | `c`: **572** (47.9%) · `cpp`: **404** (33.8%) · `rust`: **135** (11.3%) · `zig`: **84** (7.0%) |
+| **Domains** | `binary_parser`: **297** · `math_dsp`: **276** · `data_structures`: **253** · `state_machine`: **185** · `crypto`: **184** |
+| **Fuzzer Pass Rate (pipeline)** | ~**64.3%** of reconstructed candidates pass 2,000/2,000 differential tests + ASan/UBSan; all failing candidates are discarded |
 
 ---
 

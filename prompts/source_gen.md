@@ -41,6 +41,7 @@ Your task is to generate a **self-contained, deterministic, production-grade, no
    - Bounded loops only — must complete rapidly for any input up to 1,024 bytes.
 
 4. **Structural & Algorithmic Richness:**
+   - {abi_guidance}
    - Define at least **three** custom types (nested `struct`s, `enum`s / tagged unions, `packed struct` in Zig, `constexpr`/template helpers or classes with methods in C++).
    - Include at least **three** internal helper functions implementing multi-step logic (e.g., frame decoding + state transitions + integrity verification + canonical serialization).
    - Include **non-trivial control flow** (multiple conditional branches, `switch`/`match` dispatch, stateful loops, distinct negative/zero/positive `int32_t` status codes).

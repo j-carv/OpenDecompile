@@ -293,3 +293,19 @@ def test_openrouter_endpoint_resolution() -> None:
     assert headers["Authorization"] == "Bearer sk-or-test-key"
     assert "HTTP-Referer" in headers
     assert headers["X-Title"] == "OpenDecompile"
+
+
+def test_v2_domains_and_multicompiler_job_plan() -> None:
+    assert len(Domain) == 12
+    jobs = build_job_plan(
+        num_samples=20,
+        domains=[Domain.COMPRESSION, Domain.NETWORK_PROTOCOLS],
+        langs=[SourceLang.C],
+        archs=[Architecture.X86_64, Architecture.AARCH64],
+        opt_levels=[OptLevel.O1, OptLevel.OS, OptLevel.O3],
+        start_index=10,
+    )
+    assert len(jobs) == 20
+    compilers_x86 = {j.compiler.value for j in jobs if j.arch == Architecture.X86_64}
+    assert compilers_x86 == {"clang", "gcc"}
+    assert jobs[0].sample_index == 10

@@ -19,8 +19,27 @@ class OptLevel(StrEnum):
     """Supported compiler optimization flags."""
 
     O0 = "-O0"
+    O1 = "-O1"
+    OS = "-Os"
     O2 = "-O2"
     O3 = "-O3"
+
+
+class CompilerToolchain(StrEnum):
+    """Compiler backend used to build the target binary."""
+
+    CLANG = "clang"
+    GCC = "gcc"
+    RUSTC = "rustc"
+    ZIG = "zig"
+
+
+class AbiKind(StrEnum):
+    """ABI contract family for target_fn."""
+
+    BUFFER = "buffer"
+    MULTI_FN_CALLGRAPH = "multi_fn_callgraph"
+    IO_VTABLE = "io_vtable"
 
 
 class SourceLang(StrEnum):
@@ -146,8 +165,10 @@ class PipelineConfig(BaseSettings):
 
     # Compiler & cross-execution settings
     c_compiler_x86_64: str = Field(default="clang")
+    c_compiler_x86_64_gcc: str = Field(default="gcc")
     c_compiler_aarch64: str = Field(default="aarch64-linux-gnu-gcc")
     cpp_compiler_x86_64: str = Field(default="clang++")
+    cpp_compiler_x86_64_gcc: str = Field(default="g++")
     cpp_compiler_aarch64: str = Field(default="aarch64-linux-gnu-g++")
     rust_compiler: str = Field(default="rustc")
     zig_compiler: str = Field(default="zig")

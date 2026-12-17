@@ -16,7 +16,15 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 
 from src.compiler import CompilationError, compile_source_to_so
-from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
+from src.config import (
+    AbiKind,
+    Architecture,
+    CompilerToolchain,
+    LLMBackend,
+    OptLevel,
+    PipelineConfig,
+    SourceLang,
+)
 from src.exporter import (
     CheckpointStore,
     DatasetRecord,
@@ -41,8 +49,10 @@ class PipelineJob:
     sample_index: int
     domain: Domain
     source_lang: SourceLang
+    compiler: CompilerToolchain
     arch: Architecture
     opt_level: OptLevel
+    abi_kind: AbiKind = AbiKind.MULTI_FN_CALLGRAPH
 
 
 @dataclass(slots=True)
@@ -79,6 +89,16 @@ def get_free_disk_gb(path: Path) -> float:
     return usage.free / (1024**3)
 
 
+def _toolchains_for(lang: SourceLang, arch: Architecture) -> list[CompilerToolchain]:
+    if lang in (SourceLang.C, SourceLang.CPP):
+        if arch == Architecture.X86_64:
+            return [CompilerToolchain.CLANG, CompilerToolchain.GCC]
+        return [CompilerToolchain.GCC]
+    if lang == SourceLang.RUST:
+        return [CompilerToolchain.RUSTC]
+    return [CompilerToolchain.ZIG]
+
+
 def build_job_plan(
     *,
     num_samples: int,
@@ -86,31 +106,38 @@ def build_job_plan(
     langs: list[SourceLang],
     archs: list[Architecture],
     opt_levels: list[OptLevel],
+    start_index: int = 0,
+    abi_kind: AbiKind = AbiKind.MULTI_FN_CALLGRAPH,
 ) -> list[PipelineJob]:
-    """Build a balanced job plan multiplying each unique algorithm across all arch x opt variants."""
+    """Build a balanced job plan multiplying each unique algorithm across arch x compiler x opt."""
     jobs: list[PipelineJob] = []
     source_combos = [(domain, lang) for domain in domains for lang in langs]
-    target_variants = [(arch, opt) for arch in archs for opt in opt_levels]
 
-    source_idx = 0
+    source_idx = start_index
     while len(jobs) < num_samples:
         domain, lang = source_combos[source_idx % len(source_combos)]
-        source_group_id = f"src{source_idx:05d}_{domain.value}_{lang.value}"
-        for arch, opt in target_variants:
-            if len(jobs) >= num_samples:
-                break
-            job_key = f"{source_group_id}_{arch.value}_{opt.value.lstrip('-')}"
-            jobs.append(
-                PipelineJob(
-                    job_key=job_key,
-                    source_group_id=source_group_id,
-                    sample_index=source_idx,
-                    domain=domain,
-                    source_lang=lang,
-                    arch=arch,
-                    opt_level=opt,
-                )
-            )
+        source_group_id = f"v2_src{source_idx:05d}_{domain.value}_{lang.value}"
+        for arch in archs:
+            for tc in _toolchains_for(lang, arch):
+                for opt in opt_levels:
+                    if len(jobs) >= num_samples:
+                        break
+                    job_key = (
+                        f"{source_group_id}_{arch.value}_{tc.value}_{opt.value.lstrip('-')}"
+                    )
+                    jobs.append(
+                        PipelineJob(
+                            job_key=job_key,
+                            source_group_id=source_group_id,
+                            sample_index=source_idx,
+                            domain=domain,
+                            source_lang=lang,
+                            compiler=tc,
+                            arch=arch,
+                            opt_level=opt,
+                            abi_kind=abi_kind,
+                        )
+                    )
         source_idx += 1
     return jobs
 
@@ -168,6 +195,7 @@ async def execute_job(
                     generated = await generator.generate(
                         domain=job.domain,
                         source_lang=job.source_lang,
+                        abi_kind=job.abi_kind,
                         sample_index=job.sample_index,
                     )
                 source_code = generated.source_code
@@ -204,6 +232,7 @@ async def execute_job(
                     source_lang=job.source_lang,
                     arch=job.arch,
                     opt_level=job.opt_level,
+                    compiler_toolchain=job.compiler,
                     config=config,
                 )
             except (CompilationError, RuntimeError) as exc:
@@ -308,12 +337,20 @@ async def execute_job(
             return
 
         record = DatasetRecord(
-            id=compute_sample_id(decomp.decompiled_c, job.arch.value, job.opt_level.value),
+            id=compute_sample_id(
+                decomp.decompiled_c,
+                job.arch.value,
+                job.opt_level.value,
+                artifact.compiler.value,
+            ),
             source_group_id=job.source_group_id,
             domain=job.domain.value,
             source_lang=job.source_lang.value,
+            compiler=artifact.compiler.value,
             arch=job.arch.value,
             opt_level=job.opt_level.value,
+            abi_kind=job.abi_kind.value,
+            num_functions=1 + len(decomp.called_functions),
             ghidra_pseudo_c=decomp.decompiled_c,
             disassembly=decomp.disassembly,
             reasoning_trace=reconstructed.reasoning_trace,
@@ -386,6 +423,7 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         langs=langs,
         archs=archs,
         opt_levels=opt_levels,
+        start_index=args.start_index,
     )
 
     metrics = LiveMetrics(
@@ -507,6 +545,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--num-samples", type=int, default=100, help="Number of jobs to plan.")
     parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Starting source index (useful for sharding across multiple machines/VMs).",
+    )
+    parser.add_argument(
         "--domains",
         nargs="+",
         default=[d.value for d in Domain],
@@ -527,7 +571,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--opt-levels",
         nargs="+",
-        default=[OptLevel.O0.value, OptLevel.O2.value, OptLevel.O3.value],
+        default=[o.value for o in OptLevel],
         choices=[o.value for o in OptLevel],
     )
     parser.add_argument("--workers", type=int, default=8, help="Default concurrency.")

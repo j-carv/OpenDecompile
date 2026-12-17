@@ -22,8 +22,11 @@ PARQUET_SCHEMA = pa.schema(
         pa.field("source_group_id", pa.string(), nullable=False),
         pa.field("domain", pa.string(), nullable=False),
         pa.field("source_lang", pa.string(), nullable=False),
+        pa.field("compiler", pa.string(), nullable=False),
         pa.field("arch", pa.string(), nullable=False),
         pa.field("opt_level", pa.string(), nullable=False),
+        pa.field("abi_kind", pa.string(), nullable=False),
+        pa.field("num_functions", pa.int32(), nullable=False),
         pa.field("ghidra_pseudo_c", pa.string(), nullable=False),
         pa.field("disassembly", pa.string(), nullable=False),
         pa.field("reasoning_trace", pa.string(), nullable=False),
@@ -45,9 +48,15 @@ _GHIDRA_AUTO_NAME_RE = re.compile(
 )
 
 
-def compute_sample_id(ghidra_pseudo_c: str, arch: str, opt_level: str) -> str:
-    """Compute a deterministic SHA-256 ID from Ghidra pseudo-C, architecture, and opt level."""
-    payload = f"{arch}\x00{opt_level}\x00{ghidra_pseudo_c.strip()}".encode("utf-8")
+def compute_sample_id(
+    ghidra_pseudo_c: str,
+    arch: str,
+    opt_level: str,
+    compiler: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 ID from Ghidra pseudo-C, arch, opt level, and compiler."""
+    prefix = f"{arch}\x00{opt_level}\x00{compiler}\x00" if compiler else f"{arch}\x00{opt_level}\x00"
+    payload = f"{prefix}{ghidra_pseudo_c.strip()}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -61,14 +70,17 @@ def compute_structural_fingerprint(code: str) -> str:
 
 
 class DatasetRecord(BaseModel):
-    """Single verified dataset row matching the official Parquet schema."""
+    """Single verified dataset row matching the official v2 Parquet schema."""
 
     id: str = Field(min_length=64, max_length=64)
     source_group_id: str = Field(min_length=1)
     domain: str
     source_lang: str
+    compiler: str = Field(default="clang")
     arch: str
     opt_level: str
+    abi_kind: str = Field(default="buffer")
+    num_functions: int = Field(default=1, ge=1)
     ghidra_pseudo_c: str = Field(min_length=1)
     disassembly: str = Field(min_length=1)
     reasoning_trace: str = Field(min_length=1)
@@ -103,13 +115,14 @@ class ExportSummary(BaseModel):
 def deduplicate_records(records: list[DatasetRecord]) -> list[DatasetRecord]:
     """Remove exact ID duplicates and structurally identical pseudo-C duplicates."""
     seen_ids: set[str] = set()
-    seen_fingerprints: set[tuple[str, str, str]] = set()
+    seen_fingerprints: set[tuple[str, str, str, str]] = set()
     unique: list[DatasetRecord] = []
 
     for rec in records:
         if rec.id in seen_ids:
             continue
         fp = (
+            rec.compiler,
             rec.arch,
             rec.opt_level,
             compute_structural_fingerprint(rec.ghidra_pseudo_c),

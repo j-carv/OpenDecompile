@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from pydantic import BaseModel, Field
 
-from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
+from src.config import Architecture, CompilerToolchain, OptLevel, PipelineConfig, SourceLang
 
 
 class CompilationError(RuntimeError):
@@ -21,6 +21,7 @@ class CompiledArtifact(BaseModel):
     source_lang: SourceLang
     arch: Architecture
     opt_level: OptLevel
+    compiler: CompilerToolchain
     unstripped_so: Path
     stripped_so: Path
     entry_offset: int = Field(description="ELF virtual address / offset of target_fn before strip.")
@@ -85,10 +86,11 @@ def compile_source_to_so(
     source_lang: SourceLang = SourceLang.C,
     arch: Architecture = Architecture.X86_64,
     opt_level: OptLevel = OptLevel.O2,
+    compiler_toolchain: CompilerToolchain | None = None,
     symbol_name: str = "target_fn",
     config: PipelineConfig | None = None,
 ) -> CompiledArtifact:
-    """Compile C11 or Rust source into an unstripped .so and a stripped .so with entry offset."""
+    """Compile C11/C++20/Rust/Zig source into unstripped + stripped .so with entry offset."""
     cfg = config or PipelineConfig()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -102,13 +104,30 @@ def compile_source_to_so(
     src_path = output_dir / f"module.{ext}"
     src_path.write_text(source_code, encoding="utf-8")
 
-    unstripped_so = output_dir / f"target_{arch.value}_{opt_level.value.lstrip('-')}.so"
-    stripped_so = output_dir / f"target_{arch.value}_{opt_level.value.lstrip('-')}.stripped.so"
+    # Resolve compiler toolchain (allows mixing GCC and Clang on x86_64 for C/C++)
+    if source_lang in (SourceLang.C, SourceLang.CPP):
+        if arch == Architecture.AARCH64:
+            resolved_tc = CompilerToolchain.GCC
+        elif compiler_toolchain in (CompilerToolchain.GCC, CompilerToolchain.CLANG):
+            resolved_tc = compiler_toolchain
+        else:
+            resolved_tc = CompilerToolchain.CLANG
+    elif source_lang == SourceLang.RUST:
+        resolved_tc = CompilerToolchain.RUSTC
+    else:
+        resolved_tc = CompilerToolchain.ZIG
+
+    opt_tag = opt_level.value.lstrip("-")
+    unstripped_so = output_dir / f"target_{arch.value}_{resolved_tc.value}_{opt_tag}.so"
+    stripped_so = output_dir / f"target_{arch.value}_{resolved_tc.value}_{opt_tag}.stripped.so"
 
     if source_lang == SourceLang.C:
-        compiler = (
-            cfg.c_compiler_x86_64 if arch == Architecture.X86_64 else cfg.c_compiler_aarch64
-        )
+        if arch == Architecture.AARCH64:
+            compiler = cfg.c_compiler_aarch64
+        elif resolved_tc == CompilerToolchain.GCC:
+            compiler = cfg.c_compiler_x86_64_gcc
+        else:
+            compiler = cfg.c_compiler_x86_64
         cmd = [
             compiler,
             "-std=c11",
@@ -123,9 +142,12 @@ def compile_source_to_so(
             str(unstripped_so),
         ]
     elif source_lang == SourceLang.CPP:
-        compiler = (
-            cfg.cpp_compiler_x86_64 if arch == Architecture.X86_64 else cfg.cpp_compiler_aarch64
-        )
+        if arch == Architecture.AARCH64:
+            compiler = cfg.cpp_compiler_aarch64
+        elif resolved_tc == CompilerToolchain.GCC:
+            compiler = cfg.cpp_compiler_x86_64_gcc
+        else:
+            compiler = cfg.cpp_compiler_x86_64
         cmd = [
             compiler,
             "-std=c++20",
@@ -147,14 +169,20 @@ def compile_source_to_so(
             if arch == Architecture.X86_64
             else "aarch64-unknown-linux-gnu"
         )
-        rust_opt = opt_level.value.lstrip("-O")
+        rust_opt_map = {
+            OptLevel.O0: "0",
+            OptLevel.O1: "1",
+            OptLevel.OS: "s",
+            OptLevel.O2: "2",
+            OptLevel.O3: "3",
+        }
         cmd = [
             cfg.rust_compiler,
             "--edition=2021",
             "--crate-type=cdylib",
             f"--target={rust_target}",
             "-C",
-            f"opt-level={rust_opt}",
+            f"opt-level={rust_opt_map[opt_level]}",
             "-C",
             "panic=abort",
             "-C",
@@ -171,6 +199,8 @@ def compile_source_to_so(
         zig_target = "x86_64-linux-gnu" if arch == Architecture.X86_64 else "aarch64-linux-gnu"
         zig_opt_map = {
             OptLevel.O0: "Debug",
+            OptLevel.O1: "ReleaseSafe",
+            OptLevel.OS: "ReleaseSmall",
             OptLevel.O2: "ReleaseSafe",
             OptLevel.O3: "ReleaseFast",
         }
@@ -195,6 +225,7 @@ def compile_source_to_so(
         source_lang=source_lang,
         arch=arch,
         opt_level=opt_level,
+        compiler=resolved_tc,
         unstripped_so=unstripped_so,
         stripped_so=stripped_so,
         entry_offset=entry_offset,

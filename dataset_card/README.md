@@ -175,6 +175,7 @@ sft_train = ds["train"].map(format_for_sft)
 
 ---
 
+<!-- STATS:START -->
 ## Quality Metrics & Distribution (v1 Verified Release: `1,195` Samples)
 
 - **Splits:** `train = 1,068` (89.4%) | `test = 127` (10.6%) — grouped by `source_group_id` (**307 unique algorithm groups**, **0 duplicates**, **0 train/test leakage**)
@@ -189,6 +190,7 @@ sft_train = ds["train"].map(format_for_sft)
 | **Languages** | `c`: **572** (47.9%) · `cpp`: **404** (33.8%) · `rust`: **135** (11.3%) · `zig`: **84** (7.0%) |
 | **Domains** | `binary_parser`: **297** · `math_dsp`: **276** · `data_structures`: **253** · `state_machine`: **185** · `crypto`: **184** |
 | **Fuzzer Pass Rate (pipeline)** | ~**64.3%** of reconstructed candidates pass 2,000/2,000 differential tests + ASan/UBSan; all failing candidates are discarded |
+<!-- STATS:END -->
 
 ---
 

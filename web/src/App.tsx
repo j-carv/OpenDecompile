@@ -68,6 +68,7 @@ export function App() {
               const changed =
                 !prev ||
                 prev.total !== data.total ||
+                prev.running !== data.running ||
                 prev.last_updated !== data.last_updated ||
                 prev.db_exists !== data.db_exists;
               if (changed) setRefreshTick((t) => t + 1);

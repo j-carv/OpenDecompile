@@ -73,6 +73,11 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})")}
+    return column in cols
+
+
 def _get_fingerprint(db_path: Path) -> str:
     """Cheap snapshot fingerprint used by SSE to detect pipeline writes."""
     conn = _open_readonly(db_path)
@@ -82,9 +87,12 @@ def _get_fingerprint(db_path: Path) -> str:
         if not _has_table(conn, "pipeline_runs"):
             return "empty"
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS last_ts FROM pipeline_runs"
+            "SELECT COUNT(*) AS cnt, "
+            "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_cnt, "
+            "COALESCE(MAX(updated_at), '') AS last_ts "
+            "FROM pipeline_runs"
         ).fetchone()
-        return f"{row['cnt']}:{row['last_ts']}"
+        return f"{row['cnt']}:{row['running_cnt'] or 0}:{row['last_ts']}"
     except sqlite3.Error:
         return "busy"
     finally:
@@ -98,6 +106,7 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
         "db_exists": False,
         "output_dir": str(output_dir),
         "free_disk_gb": _free_disk_gb(output_dir),
+        "running": 0,
         "verified": 0,
         "failed": 0,
         "total": 0,
@@ -108,6 +117,7 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
         "by_lang": [],
         "by_arch": [],
         "by_opt": [],
+        "active": [],
         "recent": [],
     }
     conn = _open_readonly(db_path)
@@ -120,6 +130,7 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
 
         base["db_exists"] = True
         stages: dict[str, int] = {stage: 0 for stage in FAILURE_STAGES}
+        running = 0
         verified = 0
         failed = 0
         for row in conn.execute(
@@ -127,7 +138,9 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
             "FROM pipeline_runs GROUP BY status, error_stage"
         ):
             cnt = int(row["cnt"])
-            if row["status"] == "verified":
+            if row["status"] == "running":
+                running += cnt
+            elif row["status"] == "verified":
                 verified += cnt
             elif row["status"] == "failed":
                 failed += cnt
@@ -135,6 +148,7 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
                 stages[stage] = stages.get(stage, 0) + cnt
 
         attempted_fuzz = verified + stages.get("fuzz", 0) + stages.get("asan", 0)
+        base["running"] = running
         base["verified"] = verified
         base["failed"] = failed
         base["total"] = verified + failed
@@ -159,7 +173,8 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
                 f"SELECT {col} AS name, "
                 "SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified, "
                 "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
-                f"FROM pipeline_runs GROUP BY {col} ORDER BY (verified + failed) DESC, {col} ASC"
+                "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
+                f"GROUP BY {col} ORDER BY (verified + failed) DESC, {col} ASC"
             ).fetchall()
             base[key] = [
                 {
@@ -170,10 +185,21 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
                 for r in rows
             ]
 
+        if running > 0:
+            has_stage = _has_column(conn, "pipeline_runs", "current_stage")
+            stage_expr = "current_stage" if has_stage else "NULL AS current_stage"
+            active_rows = conn.execute(
+                f"SELECT job_key, domain, source_lang, arch, opt_level, {stage_expr}, updated_at "
+                "FROM pipeline_runs WHERE status = 'running' "
+                "ORDER BY updated_at DESC LIMIT 24"
+            ).fetchall()
+            base["active"] = [dict(r) for r in active_rows]
+
         recent_rows = conn.execute(
             "SELECT job_key, domain, source_lang, arch, opt_level, status, "
             "error_stage, updated_at "
-            "FROM pipeline_runs ORDER BY updated_at DESC LIMIT 12"
+            "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
+            "ORDER BY updated_at DESC LIMIT 12"
         ).fetchall()
         base["recent"] = [dict(r) for r in recent_rows]
         return base

@@ -15,10 +15,21 @@ export interface RecentRun {
   updated_at: string;
 }
 
+export interface ActiveRun {
+  job_key: string;
+  domain: string;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  current_stage: string | null;
+  updated_at: string;
+}
+
 export interface OverviewData {
   db_exists: boolean;
   output_dir: string;
   free_disk_gb: number | null;
+  running: number;
   verified: number;
   failed: number;
   total: number;
@@ -29,6 +40,7 @@ export interface OverviewData {
   by_lang: BreakdownRow[];
   by_arch: BreakdownRow[];
   by_opt: BreakdownRow[];
+  active: ActiveRun[];
   recent: RecentRun[];
 }
 

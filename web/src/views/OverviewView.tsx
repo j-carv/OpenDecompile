@@ -18,6 +18,29 @@ interface OverviewViewProps {
 
 type BreakdownTab = "lang" | "arch" | "opt" | "stage";
 
+const PIPELINE_STAGES = ["generate", "compile", "ghidra", "reconstruct", "fuzz"] as const;
+
+function StageSteps({ stage }: { stage: string | null }) {
+  const idx = stage ? PIPELINE_STAGES.indexOf(stage as (typeof PIPELINE_STAGES)[number]) : -1;
+  return (
+    <div className="flex items-center gap-2">
+      <div className="hidden items-center gap-1 sm:flex" aria-hidden="true">
+        {PIPELINE_STAGES.map((name, i) => (
+          <span
+            key={name}
+            className={
+              i <= idx
+                ? "h-1 w-3.5 rounded-full bg-primary"
+                : "h-1 w-3.5 rounded-full bg-border-strong/70"
+            }
+          />
+        ))}
+      </div>
+      <span className="w-[84px] font-mono text-[11px] text-foreground">{stage ?? "starting"}</span>
+    </div>
+  );
+}
+
 function BreakdownList({ rows }: { rows: BreakdownRow[] }) {
   const maxTotal = Math.max(1, ...rows.map((r) => r.verified + r.failed));
   if (rows.length === 0) {
@@ -153,19 +176,20 @@ export function OverviewView({
     );
   }
 
-  if (data.total === 0) {
+  if (data.total === 0 && data.running === 0) {
     return (
       <section className="island flex h-full min-h-0 flex-1 flex-col overflow-hidden">
         <EmptyState
           title="No completed jobs yet"
-          description="The checkpoint database exists, but no samples have finished verifying or failing yet."
+          description="The checkpoint database exists, but no samples have started yet."
         />
       </section>
     );
   }
 
-  const verifiedPct = Math.round((data.verified / data.total) * 100);
+  const verifiedPct = data.total > 0 ? Math.round((data.verified / data.total) * 100) : 0;
   const activeStages = Object.entries(data.stages).filter(([, c]) => c > 0);
+  const activeRuns = data.active ?? [];
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-1.5">
@@ -175,16 +199,29 @@ export function OverviewView({
         </div>
       )}
 
-      {/* Compact single-line telemetry strip (replaces giant KPI cards) */}
+      {/* Compact single-line telemetry strip */}
       <div className="island flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-5 gap-y-1.5 px-4 py-2 text-xs">
         <h1 className="sr-only">Overview</h1>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+          {data.running > 0 && (
+            <>
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-mono text-[13px] font-medium text-primary">
+                  {formatNumber(data.running)}
+                </span>
+                <span className="text-foreground">running</span>
+              </div>
+              <span className="h-3 w-px bg-border" aria-hidden="true" />
+            </>
+          )}
           <div className="flex items-baseline gap-1.5">
             <span className="font-mono text-[13px] font-medium text-foreground">
               {formatNumber(data.verified)}
             </span>
             <span className="text-muted-foreground">verified</span>
-            <span className="font-mono text-[11px] text-success">{verifiedPct}%</span>
+            {data.total > 0 && (
+              <span className="font-mono text-[11px] text-success">{verifiedPct}%</span>
+            )}
           </div>
           <span className="h-3 w-px bg-border" aria-hidden="true" />
           <div className="flex items-baseline gap-1.5">
@@ -210,16 +247,18 @@ export function OverviewView({
         </div>
 
         <div className="flex items-center gap-3">
-          <div
-            className="hidden h-1.5 w-32 overflow-hidden rounded-full bg-surface md:flex"
-            aria-label={`${verifiedPct}% verified`}
-          >
-            <div className="h-full bg-primary" style={{ width: `${verifiedPct}%` }} />
+          {data.total > 0 && (
             <div
-              className="h-full bg-border-strong"
-              style={{ width: `${100 - verifiedPct}%` }}
-            />
-          </div>
+              className="hidden h-1.5 w-32 overflow-hidden rounded-full bg-surface md:flex"
+              aria-label={`${verifiedPct}% verified`}
+            >
+              <div className="h-full bg-primary" style={{ width: `${verifiedPct}%` }} />
+              <div
+                className="h-full bg-border-strong"
+                style={{ width: `${100 - verifiedPct}%` }}
+              />
+            </div>
+          )}
           {data.last_updated && (
             <span className="tabular-nums text-[11px] text-subtle-foreground">
               Updated {formatRelativeTime(data.last_updated)}
@@ -228,7 +267,7 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Two floating workbench islands */}
+      {/* Floating workbench islands */}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-1.5 xl:grid-cols-[360px_1fr]">
         {/* Left island: Distribution */}
         <section className="island flex min-h-0 flex-col overflow-hidden">
@@ -253,88 +292,137 @@ export function OverviewView({
           </div>
           <div className="flex h-8 shrink-0 items-center justify-between border-t border-border px-4 font-mono text-[11px] text-subtle-foreground">
             <span className="truncate">{data.output_dir}/checkpoints.sqlite3</span>
-            <span className="shrink-0 tabular-nums">{formatNumber(data.total)} rows</span>
+            <span className="shrink-0 tabular-nums">{formatNumber(data.total)} done</span>
           </div>
         </section>
 
-        {/* Right island: Flush-edge recent runs table */}
-        <section className="island flex min-h-0 flex-col overflow-hidden">
-          <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
-            <h2 className="text-xs font-semibold text-foreground">Recent runs</h2>
-            <span className="text-[11px] text-subtle-foreground">Select a row to inspect</span>
-          </div>
-          <div className="code-scroll min-h-0 flex-1 overflow-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead className="sticky top-0 z-10 bg-island text-[11px] font-medium text-subtle-foreground">
-                <tr className="border-b border-border">
-                  <th className="py-2 pl-4 pr-2 font-medium">Job</th>
-                  <th className="hidden px-2 py-2 font-medium sm:table-cell">Domain</th>
-                  <th className="hidden px-2 py-2 font-medium md:table-cell">Target</th>
-                  <th className="px-2 py-2 font-medium">Status</th>
-                  <th className="py-2 pl-2 pr-4 text-right font-medium">When</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {data.recent.map((run) => {
-                  const isVerified = run.status === "verified";
-                  return (
-                    <tr
-                      key={run.job_key}
-                      tabIndex={0}
-                      role="button"
-                      onClick={() =>
-                        isVerified ? onOpenSample(run.job_key) : onOpenFailure(run.job_key)
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          if (isVerified) onOpenSample(run.job_key);
-                          else onOpenFailure(run.job_key);
-                        }
-                      }}
-                      className="transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
-                    >
-                      <td className="max-w-[280px] py-2 pl-4 pr-2">
-                        <div className="flex items-center gap-2">
-                          {isVerified ? (
-                            <CheckCircle2
-                              className="size-3.5 shrink-0 text-success"
-                              strokeWidth={1.75}
-                            />
-                          ) : (
-                            <XCircle
-                              className="size-3.5 shrink-0 text-destructive"
-                              strokeWidth={1.75}
-                            />
-                          )}
-                          <span className="truncate font-mono text-foreground">{run.job_key}</span>
-                        </div>
-                      </td>
-                      <td className="hidden whitespace-nowrap px-2 py-2 text-muted-foreground sm:table-cell">
-                        {run.domain}
-                      </td>
-                      <td className="hidden whitespace-nowrap px-2 py-2 font-mono text-[11px] text-muted-foreground md:table-cell">
+        {/* Right column: optional In flight island + Recent runs island */}
+        <div className="flex min-h-0 min-w-0 flex-col gap-1.5">
+          {activeRuns.length > 0 && (
+            <section className="island flex max-h-[220px] shrink-0 flex-col overflow-hidden">
+              <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-4">
+                <div className="flex items-baseline gap-2">
+                  <h2 className="text-xs font-semibold text-foreground">In flight</h2>
+                  <span className="font-mono text-[11px] tabular-nums text-primary">
+                    {formatNumber(data.running)}
+                  </span>
+                </div>
+                <span className="text-[11px] text-subtle-foreground">
+                  generate / compile / ghidra / reconstruct / fuzz
+                </span>
+              </div>
+              <div className="code-scroll min-h-0 flex-1 overflow-auto divide-y divide-border">
+                {activeRuns.map((run) => (
+                  <div
+                    key={run.job_key}
+                    className="flex items-center justify-between gap-4 px-4 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-foreground">{run.job_key}</div>
+                      <div className="font-mono text-[11px] text-subtle-foreground">
                         {run.source_lang} / {run.arch} / {run.opt_level}
-                      </td>
-                      <td className="whitespace-nowrap px-2 py-2">
-                        {isVerified ? (
-                          <span className="text-success">verified</span>
-                        ) : (
-                          <Badge variant={run.error_stage === "trivial" ? "warning" : "destructive"}>
-                            {run.error_stage ?? "failed"}
-                          </Badge>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap py-2 pl-2 pr-4 text-right font-mono text-[11px] tabular-nums text-subtle-foreground">
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-4">
+                      <StageSteps stage={run.current_stage} />
+                      <span className="w-14 text-right font-mono text-[11px] tabular-nums text-subtle-foreground">
                         {formatRelativeTime(run.updated_at)}
-                      </td>
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section className="island flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
+              <h2 className="text-xs font-semibold text-foreground">Recent runs</h2>
+              <span className="text-[11px] text-subtle-foreground">Select a row to inspect</span>
+            </div>
+            {data.recent.length === 0 ? (
+              <p className="px-4 py-6 text-xs text-muted-foreground">
+                Waiting for the first job to finish.
+              </p>
+            ) : (
+              <div className="code-scroll min-h-0 flex-1 overflow-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="sticky top-0 z-10 bg-island text-[11px] font-medium text-subtle-foreground">
+                    <tr className="border-b border-border">
+                      <th className="py-2 pl-4 pr-2 font-medium">Job</th>
+                      <th className="hidden px-2 py-2 font-medium sm:table-cell">Domain</th>
+                      <th className="hidden px-2 py-2 font-medium md:table-cell">Target</th>
+                      <th className="px-2 py-2 font-medium">Status</th>
+                      <th className="py-2 pl-2 pr-4 text-right font-medium">When</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {data.recent.map((run) => {
+                      const isVerified = run.status === "verified";
+                      return (
+                        <tr
+                          key={run.job_key}
+                          tabIndex={0}
+                          role="button"
+                          onClick={() =>
+                            isVerified ? onOpenSample(run.job_key) : onOpenFailure(run.job_key)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              if (isVerified) onOpenSample(run.job_key);
+                              else onOpenFailure(run.job_key);
+                            }
+                          }}
+                          className="transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
+                        >
+                          <td className="max-w-[280px] py-2 pl-4 pr-2">
+                            <div className="flex items-center gap-2">
+                              {isVerified ? (
+                                <CheckCircle2
+                                  className="size-3.5 shrink-0 text-success"
+                                  strokeWidth={1.75}
+                                />
+                              ) : (
+                                <XCircle
+                                  className="size-3.5 shrink-0 text-destructive"
+                                  strokeWidth={1.75}
+                                />
+                              )}
+                              <span className="truncate font-mono text-foreground">
+                                {run.job_key}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="hidden whitespace-nowrap px-2 py-2 text-muted-foreground sm:table-cell">
+                            {run.domain}
+                          </td>
+                          <td className="hidden whitespace-nowrap px-2 py-2 font-mono text-[11px] text-muted-foreground md:table-cell">
+                            {run.source_lang} / {run.arch} / {run.opt_level}
+                          </td>
+                          <td className="whitespace-nowrap px-2 py-2">
+                            {isVerified ? (
+                              <span className="text-success">verified</span>
+                            ) : (
+                              <Badge
+                                variant={run.error_stage === "trivial" ? "warning" : "destructive"}
+                              >
+                                {run.error_stage ?? "failed"}
+                              </Badge>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap py-2 pl-2 pr-4 text-right font-mono text-[11px] tabular-nums text-subtle-foreground">
+                            {formatRelativeTime(run.updated_at)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
       </div>
     </div>
   );

@@ -502,3 +502,53 @@ def test_ui_server_readonly_and_wal_mode(tmp_path: Path) -> None:
     assert failures["total"] == 1
     assert failures["items"][0]["error_message"] == "Mismatch at case 7"
 
+    # In-flight running status & stage transitions
+    store.record_running(
+        job_key="job_live",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O2",
+        stage="ghidra",
+    )
+    # Must never overwrite an already-verified record
+    store.record_running(
+        job_key="job_ok",
+        domain="crypto",
+        source_lang="rust",
+        arch="aarch64",
+        opt_level="-O2",
+        stage="compile",
+    )
+    assert store.get_status("job_ok") == "verified"
+    assert store.get_status("job_live") == "running"
+
+    ov_live = client.get("/api/overview").json()
+    assert ov_live["running"] == 1
+    assert ov_live["total"] == 2
+    assert ov_live["fuzz_pass_rate"] == 50.0
+    assert [r["job_key"] for r in ov_live["active"]] == ["job_live"]
+    assert ov_live["active"][0]["current_stage"] == "ghidra"
+    assert "job_live" not in [r["job_key"] for r in ov_live["recent"]]
+
+    # Stage advances and clears on completion
+    store.record_running(
+        job_key="job_live",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O2",
+        stage="fuzz",
+    )
+    assert client.get("/api/overview").json()["active"][0]["current_stage"] == "fuzz"
+    store.record_failure(
+        job_key="job_live",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O2",
+        stage="fuzz",
+        message="timeout",
+    )
+    assert client.get("/api/overview").json()["running"] == 0
+

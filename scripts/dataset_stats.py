@@ -151,6 +151,69 @@ def _print_rich_report(stats: dict[str, Any], console: Console) -> None:
     console.print(metrics)
 
 
+STATS_START = "<!-- STATS:START -->"
+STATS_END = "<!-- STATS:END -->"
+
+
+def _fmt_buckets(counts: dict[str, int], total: int) -> str:
+    if not counts:
+        return "—"
+    denom = max(1, total)
+    return " · ".join(
+        f"`{name}`: **{cnt:,}** ({100.0 * cnt / denom:.1f}%)" for name, cnt in counts.items()
+    )
+
+
+def render_card_stats_markdown(stats: dict[str, Any]) -> str:
+    """Render a Hugging Face Dataset Card markdown block from computed stats."""
+    verified = int(stats["verified"])
+    failed = int(stats["failed"])
+    groups = int(stats["unique_source_groups"])
+    fail_stages: dict[str, int] = stats.get("fail_stages", {})
+    attempted_fuzz = verified + fail_stages.get("fuzz", 0) + fail_stages.get("asan", 0)
+    pass_rate = f"{100.0 * verified / attempted_fuzz:.1f}%" if attempted_fuzz > 0 else "—"
+    insns = stats["disasm_instructions"]
+    branches = stats["branch_count"]
+
+    lines = [
+        STATS_START,
+        f"## Quality Metrics & Distribution (`{verified:,}` Verified Samples)",
+        "",
+        f"- **Verified Samples:** `{verified:,}` across **{groups:,} unique algorithm groups** (`failed`: `{failed:,}`)",
+        f"- **Complexity (Disasm / Branches):** instructions `p50={insns['p50']}` (`p90={insns['p90']}`, `max={insns['max']}`) · branches `p50={branches['p50']}` (`p90={branches['p90']}`, `max={branches['max']}`)",
+        f"- **Difficulty Tier:** {_fmt_buckets(stats['by_difficulty'], verified)}",
+        "",
+        "| Dimension | Distribution |",
+        "| :--- | :--- |",
+        f"| **Architectures** | {_fmt_buckets(stats['by_arch'], verified)} |",
+        f"| **Optimization Levels** | {_fmt_buckets(stats['by_opt'], verified)} |",
+        f"| **Languages** | {_fmt_buckets(stats['by_lang'], verified)} |",
+        f"| **Compilers** | {_fmt_buckets(stats['by_compiler'], verified)} |",
+        f"| **Domains** | {_fmt_buckets(stats['by_domain'], verified)} |",
+        f"| **Fuzzer Pass Rate (pipeline)** | **{pass_rate}** of reconstructed candidates pass differential fuzzing + ASan/UBSan |",
+        STATS_END,
+    ]
+    return "\n".join(lines)
+
+
+def update_dataset_card(card_path: Path, stats: dict[str, Any]) -> Path:
+    """Replace the STATS:START..STATS:END block in card_path (or append it if absent)."""
+    block = render_card_stats_markdown(stats)
+    if card_path.is_file():
+        content = card_path.read_text(encoding="utf-8")
+        if STATS_START in content and STATS_END in content:
+            start_idx = content.index(STATS_START)
+            end_idx = content.index(STATS_END) + len(STATS_END)
+            updated = content[:start_idx] + block + content[end_idx:]
+        else:
+            updated = content.rstrip() + "\n\n" + block + "\n"
+    else:
+        card_path.parent.mkdir(parents=True, exist_ok=True)
+        updated = block + "\n"
+    card_path.write_text(updated, encoding="utf-8")
+    return card_path
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Print verified dataset quality and distribution statistics."
@@ -163,12 +226,23 @@ def main(argv: list[str] | None = None) -> None:
         help="Path to checkpoints.sqlite3 (default: output/checkpoints.sqlite3).",
     )
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON.")
+    parser.add_argument(
+        "--update-card",
+        nargs="?",
+        const=Path("dataset_card/README.md"),
+        default=None,
+        type=Path,
+        help="Update the stats block in dataset_card/README.md (or a custom path).",
+    )
     args = parser.parse_args(argv)
 
     stats = compute_dataset_stats(args.db_path)
+    if args.update_card is not None:
+        updated_path = update_dataset_card(args.update_card, stats)
+        Console().print(f"[bold green]Updated dataset card stats:[/bold green] {updated_path}")
     if args.as_json:
         print(json.dumps(stats, indent=2))
-    else:
+    elif args.update_card is None:
         _print_rich_report(stats, Console())
 
 

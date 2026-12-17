@@ -690,6 +690,16 @@ def test_merge_checkpoints_and_dataset_stats(tmp_path: Path) -> None:
     assert stats["by_lang"] == {"c": 1, "rust": 1}
     assert stats["disasm_instructions"]["p50"] == 48
 
+    from scripts.dataset_stats import update_dataset_card
+
+    card = tmp_path / "README.md"
+    card.write_text("# Header\n\n<!-- STATS:START -->\nold\n<!-- STATS:END -->\n\n# Footer\n", encoding="utf-8")
+    update_dataset_card(card, stats)
+    card_text = card.read_text(encoding="utf-8")
+    assert "# Header" in card_text and "# Footer" in card_text
+    assert "`2` Verified Samples" in card_text
+    assert "old" not in card_text
+
 
 def test_multi_abi_kinds_and_preflight_checks(tmp_path: Path) -> None:
     from scripts.run_pipeline import run_preflight_checks

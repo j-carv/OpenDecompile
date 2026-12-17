@@ -196,7 +196,10 @@ def test_checkpoint_store_roundtrip(tmp_path: Path) -> None:
         source_lang="c",
         source_code="int32_t target_fn(void) { return 0; }",
     )
-    assert store.get_cached_source("src00000_binary_parser_c") == "int32_t target_fn(void) { return 0; }"
+    assert (
+        store.get_cached_source("src00000_binary_parser_c")
+        == "int32_t target_fn(void) { return 0; }"
+    )
 
 
 def test_build_job_plan_distribution() -> None:
@@ -646,7 +649,9 @@ def test_merge_checkpoints_and_dataset_stats(tmp_path: Path) -> None:
     store_a = CheckpointStore(db_a)
     store_b = CheckpointStore(db_b)
 
-    rec1 = _make_record(source_group_id="g1", domain="crypto", source_lang="c", arch="x86_64", opt_level="-O2")
+    rec1 = _make_record(
+        source_group_id="g1", domain="crypto", source_lang="c", arch="x86_64", opt_level="-O2"
+    )
     rec2 = _make_record(
         source_group_id="g2",
         domain="compression",
@@ -664,12 +669,16 @@ def test_merge_checkpoints_and_dataset_stats(tmp_path: Path) -> None:
         stage="fuzz",
         message="mismatch",
     )
-    store_a.save_cached_source(source_group_id="g1", domain="crypto", source_lang="c", source_code="/* a */")
+    store_a.save_cached_source(
+        source_group_id="g1", domain="crypto", source_lang="c", source_code="/* a */"
+    )
 
     # Shard B has a verified record for job_shared — must win over Shard A's failed row
     store_b.record_success("job_shared", rec1)
     store_b.record_success("job_only_b", rec2)
-    store_b.save_cached_source(source_group_id="g2", domain="compression", source_lang="rust", source_code="/* b */")
+    store_b.save_cached_source(
+        source_group_id="g2", domain="compression", source_lang="rust", source_code="/* b */"
+    )
 
     summary = merge_checkpoint_dbs([db_a, db_b], merged)
     assert summary.sources_merged == 2
@@ -693,7 +702,9 @@ def test_merge_checkpoints_and_dataset_stats(tmp_path: Path) -> None:
     from scripts.dataset_stats import update_dataset_card
 
     card = tmp_path / "README.md"
-    card.write_text("# Header\n\n<!-- STATS:START -->\nold\n<!-- STATS:END -->\n\n# Footer\n", encoding="utf-8")
+    card.write_text(
+        "# Header\n\n<!-- STATS:START -->\nold\n<!-- STATS:END -->\n\n# Footer\n", encoding="utf-8"
+    )
     update_dataset_card(card, stats)
     card_text = card.read_text(encoding="utf-8")
     assert "# Header" in card_text and "# Footer" in card_text
@@ -765,7 +776,9 @@ def test_export_chat_eval_summary_and_compiler_flags(tmp_path: Path) -> None:
     eval_summary = summarize_eval_results(
         [
             EvalSampleResult("1", "crypto", "c", "x86_64", "-O2", "medium", "passed"),
-            EvalSampleResult("2", "crypto", "c", "x86_64", "-O3", "hard", "failed_fuzz", "mismatch"),
+            EvalSampleResult(
+                "2", "crypto", "c", "x86_64", "-O3", "hard", "failed_fuzz", "mismatch"
+            ),
             EvalSampleResult("3", "crypto", "c", "x86_64", "-O2", "easy", "skipped_compile", "err"),
         ]
     )
@@ -830,7 +843,12 @@ def test_corpus_obfuscation_decompilers_leaderboard_grpo_and_playground(tmp_path
                 "summary": {"evaluated": 2, "pass_at_1": 50.0},
                 "results": [
                     {"arch": "x86_64", "source_lang": "c", "opt_level": "-O2", "status": "passed"},
-                    {"arch": "aarch64", "source_lang": "rust", "opt_level": "-O3", "status": "failed_fuzz"},
+                    {
+                        "arch": "aarch64",
+                        "source_lang": "rust",
+                        "opt_level": "-O3",
+                        "status": "failed_fuzz",
+                    },
                 ],
             }
         ]
@@ -853,7 +871,9 @@ def test_corpus_obfuscation_decompilers_leaderboard_grpo_and_playground(tmp_path
     assert _detect_binary_format(b"MZ\x90\x00") == "PE (.exe/.dll)"
     assert _detect_binary_format(b"\x7fELF\x02\x01") == "ELF (.so/.o/bin)"
 
-    client = TestClient(create_app(output_dir=tmp_path, web_dist=tmp_path / "no-dist", enable_playground=False))
+    client = TestClient(
+        create_app(output_dir=tmp_path, web_dist=tmp_path / "no-dist", enable_playground=False)
+    )
     st = client.get("/api/playground/status").json()
     assert st["enabled"] is False
     assert ".exe" in st["supported_formats"]
@@ -863,4 +883,3 @@ def test_corpus_obfuscation_decompilers_leaderboard_grpo_and_playground(tmp_path
         json={"filename": "test.exe", "content_b64": base64.b64encode(b"MZ\x90\x00").decode()},
     )
     assert resp.status_code == 403
-

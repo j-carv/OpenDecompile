@@ -485,7 +485,9 @@ def query_grouped_failures(
                 }
             else:
                 entry["count"] += 1
-        groups = sorted(buckets.values(), key=lambda g: (-int(g["count"]), g["stage"], g["signature"]))
+        groups = sorted(
+            buckets.values(), key=lambda g: (-int(g["count"]), g["stage"], g["signature"])
+        )
         return {
             "db_exists": True,
             "total_failures": len(rows),
@@ -577,7 +579,12 @@ def _detect_binary_format(data: bytes) -> str:
         return "PE (.exe/.dll)"
     if data.startswith(b"\x7fELF"):
         return "ELF (.so/.o/bin)"
-    if data[:4] in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+    if data[:4] in (
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+    ):
         return "Mach-O"
     return "Raw/Unknown"
 
@@ -762,7 +769,9 @@ def create_app(
                 result["reasoning_trace"] = recon.reasoning_trace
                 result["reconstructed_code"] = recon.reconstructed_code
             except (LLMClientError, ValueError, RuntimeError) as exc:
-                raise HTTPException(status_code=502, detail=f"LLM reconstruction failed: {exc}") from exc
+                raise HTTPException(
+                    status_code=502, detail=f"LLM reconstruction failed: {exc}"
+                ) from exc
 
         return result
 
@@ -807,11 +816,7 @@ def create_app(
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str) -> FileResponse:
             candidate = (resolved_dist / full_path).resolve()
-            if (
-                full_path
-                and candidate.is_file()
-                and resolved_dist.resolve() in candidate.parents
-            ):
+            if full_path and candidate.is_file() and resolved_dist.resolve() in candidate.parents:
                 return FileResponse(candidate)
             if not index_html.is_file():
                 raise HTTPException(status_code=404, detail="WebUI bundle not built.")

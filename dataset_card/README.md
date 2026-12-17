@@ -170,6 +170,7 @@ def format_for_sft(example: dict) -> dict:
     )
     return {"prompt": prompt, "completion": completion}
 
+
 sft_train = ds["train"].map(format_for_sft)
 ```
 

@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+
 from pydantic import BaseModel, Field
 
 from src.config import Architecture, CompilerToolchain, OptLevel, PipelineConfig, SourceLang
@@ -65,7 +66,7 @@ def extract_symbol_offset(binary_path: Path, symbol_name: str = "target_fn") -> 
 
     raise CompilationError(
         f"Symbol '{symbol_name}' not found in {binary_path}. "
-        "Ensure target_fn has external C linkage (and #[no_mangle] pub extern \"C\" in Rust)."
+        'Ensure target_fn has external C linkage (and #[no_mangle] pub extern "C" in Rust).'
     )
 
 

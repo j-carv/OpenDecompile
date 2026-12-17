@@ -224,7 +224,9 @@ def main(argv: list[str] | None = None) -> None:
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
     table.add_row("Evaluated", str(summary["evaluated"]))
-    table.add_row("Passed (pass@1)", f"[green]{summary['passed']} ({summary['pass_at_1']}%)[/green]")
+    table.add_row(
+        "Passed (pass@1)", f"[green]{summary['passed']} ({summary['pass_at_1']}%)[/green]"
+    )
     table.add_row("Failed: Reconstruct", str(summary["failed_reconstruct"]))
     table.add_row("Failed: Differential Fuzz", str(summary["failed_fuzz"]))
     table.add_row("Failed: ASan / UBSan", str(summary["failed_asan"]))

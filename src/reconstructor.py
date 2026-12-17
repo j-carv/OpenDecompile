@@ -9,10 +9,8 @@ from src.generator import strip_markdown_code_fences
 from src.ghidra_runner import DecompilationResult
 from src.llm_client import AsyncLLMClient
 
-
 C_ABI_SIGNATURE = (
-    "int32_t target_fn(const uint8_t *in_buf, size_t in_len, "
-    "uint8_t *out_buf, size_t *out_len);"
+    "int32_t target_fn(const uint8_t *in_buf, size_t in_len, uint8_t *out_buf, size_t *out_len);"
 )
 CPP_ABI_SIGNATURE = (
     'extern "C" int32_t target_fn(const uint8_t *in_buf, size_t in_len, '
@@ -78,7 +76,9 @@ class CodeReconstructor:
             .replace("{disassembly}", decomp.disassembly)
         )
         if repair_feedback:
-            prev_block = f"\n\nPrevious candidate code:\n```\n{previous_code}\n```" if previous_code else ""
+            prev_block = (
+                f"\n\nPrevious candidate code:\n```\n{previous_code}\n```" if previous_code else ""
+            )
             user_prompt += (
                 "\n\n## Previous Verification Failure (Fix This)\n"
                 "Your previous reconstruction failed verification with the following diagnostic:\n"

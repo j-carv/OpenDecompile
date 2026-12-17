@@ -33,8 +33,6 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Informational until the existing Ruff findings on main are cleaned up.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

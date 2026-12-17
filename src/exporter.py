@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from collections import defaultdict
@@ -14,7 +15,6 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field, field_validator
-
 
 PARQUET_SCHEMA = pa.schema(
     [
@@ -55,8 +55,10 @@ def compute_sample_id(
     compiler: str = "",
 ) -> str:
     """Compute a deterministic SHA-256 ID from Ghidra pseudo-C, arch, opt level, and compiler."""
-    prefix = f"{arch}\x00{opt_level}\x00{compiler}\x00" if compiler else f"{arch}\x00{opt_level}\x00"
-    payload = f"{prefix}{ghidra_pseudo_c.strip()}".encode("utf-8")
+    prefix = (
+        f"{arch}\x00{opt_level}\x00{compiler}\x00" if compiler else f"{arch}\x00{opt_level}\x00"
+    )
+    payload = f"{prefix}{ghidra_pseudo_c.strip()}".encode()
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -190,7 +192,9 @@ def _write_parquet(records: list[DatasetRecord], path: Path) -> None:
             rows[field.name].append(dumped[field.name])
 
     table = pa.Table.from_pydict(rows, schema=PARQUET_SCHEMA)
-    pq.write_table(table, path, compression="zstd")
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    os.replace(tmp_path, path)
 
 
 def export_dataset_to_parquet(
@@ -222,11 +226,13 @@ def export_dataset_to_parquet(
 
 
 def export_records_to_jsonl(records: list[DatasetRecord], output_path: Path) -> Path:
-    """Export verified records to a JSONL file for inspection or downstream tooling."""
+    """Export verified records to a JSONL file atomically for inspection or downstream tooling."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as handle:
+    tmp_path = output_path.with_suffix(f"{output_path.suffix}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
         for rec in records:
             handle.write(rec.model_dump_json() + "\n")
+    os.replace(tmp_path, output_path)
     return output_path
 
 
@@ -269,11 +275,12 @@ class CheckpointStore:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS pipeline_runs (

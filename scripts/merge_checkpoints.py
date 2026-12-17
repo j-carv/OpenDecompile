@@ -67,7 +67,9 @@ def merge_checkpoint_dbs(source_paths: list[Path], target_path: Path) -> MergeSu
                 src_cols = {
                     str(r["name"]) for r in src_conn.execute("PRAGMA table_info(pipeline_runs)")
                 }
-                stage_expr = "current_stage" if "current_stage" in src_cols else "NULL AS current_stage"
+                stage_expr = (
+                    "current_stage" if "current_stage" in src_cols else "NULL AS current_stage"
+                )
                 for row in src_conn.execute(
                     "SELECT job_key, domain, source_lang, arch, opt_level, status, "
                     f"{stage_expr}, error_stage, error_message, record_json, updated_at "

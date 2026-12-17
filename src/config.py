@@ -432,7 +432,10 @@ class PipelineConfig(BaseSettings):
 
         return [
             ("LLM Backend", self.llm_backend.value),
-            ("Generator Model", f"{self.generator_model} (effort={self.generator_reasoning_effort})"),
+            (
+                "Generator Model",
+                f"{self.generator_model} (effort={self.generator_reasoning_effort})",
+            ),
             (
                 "Reconstructor Model",
                 f"{self.reconstructor_model} (effort={self.reconstructor_reasoning_effort})",

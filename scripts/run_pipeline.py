@@ -36,7 +36,6 @@ from src.config import (
 )
 from src.corpus_seeder import load_corpus_seeds
 from src.decompiler_backends import DecompilerProtocol, create_decompiler
-from src.obfuscator import obfuscate_c_source
 from src.exporter import (
     CheckpointStore,
     DatasetRecord,
@@ -47,8 +46,9 @@ from src.exporter import (
 )
 from src.fuzzer_oracle import FuzzerOracle
 from src.generator import SourceGenerator
-from src.ghidra_runner import GhidraError, GhidraRunner, evaluate_complexity_gate
+from src.ghidra_runner import GhidraError, evaluate_complexity_gate
 from src.llm_client import AsyncLLMClient, LLMClientError
+from src.obfuscator import obfuscate_c_source
 from src.reconstructor import CodeReconstructor
 
 
@@ -137,9 +137,7 @@ def build_job_plan(
                 for opt in opt_levels:
                     if len(jobs) >= num_samples:
                         break
-                    job_key = (
-                        f"{source_group_id}_{arch.value}_{tc.value}_{opt.value.lstrip('-')}"
-                    )
+                    job_key = f"{source_group_id}_{arch.value}_{tc.value}_{opt.value.lstrip('-')}"
                     jobs.append(
                         PipelineJob(
                             job_key=job_key,
@@ -508,13 +506,19 @@ def run_preflight_checks(config: PipelineConfig, output_dir: Path) -> list[tuple
             (
                 "OpenAI-compatible API key",
                 key_ok,
-                f"configured ({config.llm_base_url})" if key_ok else "missing GHIDRA_RE_LLM_API_KEY",
+                f"configured ({config.llm_base_url})"
+                if key_ok
+                else "missing GHIDRA_RE_LLM_API_KEY",
             )
         )
     else:
         codex_path = shutil.which(config.codex_cli_bin)
         checks.append(
-            ("Codex CLI", codex_path is not None, codex_path or f"not found ({config.codex_cli_bin})")
+            (
+                "Codex CLI",
+                codex_path is not None,
+                codex_path or f"not found ({config.codex_cli_bin})",
+            )
         )
 
     return checks
@@ -580,9 +584,7 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                     readme_path=readme,
                     private=config.hub_private,
                 )
-                console.print(
-                    f"[bold green]Uploaded to HF Hub:[/bold green] {config.push_to_hub}"
-                )
+                console.print(f"[bold green]Uploaded to HF Hub:[/bold green] {config.push_to_hub}")
         return
 
     if args.check:
@@ -756,7 +758,9 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                 progress.advance(task_id)
                 live.update(_render_dashboard(metrics, progress))
 
-        with Live(_render_dashboard(metrics, progress), console=console, refresh_per_second=4) as live:
+        with Live(
+            _render_dashboard(metrics, progress), console=console, refresh_per_second=4
+        ) as live:
             await asyncio.gather(*(_worker(job, live) for job in pending_jobs))
 
     if interrupted:

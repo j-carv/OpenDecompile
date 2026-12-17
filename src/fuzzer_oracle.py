@@ -10,10 +10,10 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
 from pydantic import BaseModel, Field
 
 from src.config import Architecture, PipelineConfig, SourceLang
-
 
 ASAN_EXIT_CODE = 77
 UBSAN_EXIT_CODE = 78
@@ -751,9 +751,7 @@ class FuzzerOracle:
             env["ASAN_OPTIONS"] = (
                 f"detect_leaks=0:halt_on_error=1:exitcode={ASAN_EXIT_CODE}:abort_on_error=0"
             )
-            env["UBSAN_OPTIONS"] = (
-                f"print_stacktrace=1:halt_on_error=1:exitcode={UBSAN_EXIT_CODE}"
-            )
+            env["UBSAN_OPTIONS"] = f"print_stacktrace=1:halt_on_error=1:exitcode={UBSAN_EXIT_CODE}"
 
         return subprocess.run(
             cmd,
@@ -784,9 +782,7 @@ class FuzzerOracle:
             if deterministic_cases is None
             else deterministic_cases
         )
-        rand_count = (
-            self.config.fuzz_random_cases if random_cases is None else random_cases
-        )
+        rand_count = self.config.fuzz_random_cases if random_cases is None else random_cases
         total_tests = det_count + rand_count
         fuzz_seed = self.config.fuzz_seed if seed is None else seed
 
@@ -931,9 +927,7 @@ class FuzzerOracle:
                 use_sanitizers = False
 
             try:
-                recon_proc = self._run_harness_subprocess(
-                    recon_cmd, with_sanitizers=use_sanitizers
-                )
+                recon_proc = self._run_harness_subprocess(recon_cmd, with_sanitizers=use_sanitizers)
             except subprocess.TimeoutExpired:
                 return FuzzResult(
                     passed=False,

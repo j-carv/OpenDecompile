@@ -71,6 +71,30 @@ Every verified sample goes through a closed-loop deterministic verification cycl
 >   pipeline --backend codex_cli --config configs/full.toml
 > ```
 
+## WebUI (Live Monitor & Inspector)
+
+OpenDecompile includes an optional, **read-only** WebUI built with Vite, React, TypeScript, and shadcn/ui. It runs in its own container/process and opens `output/checkpoints.sqlite3` in strict SQLite read-only mode (`mode=ro`, `PRAGMA query_only = ON`) while the pipeline uses WAL mode—so crashing, stopping, or restarting the UI never affects generation.
+
+- **Overview:** live SSE-streamed verified/failed counts, fuzz pass rate, cached sources, breakdown by language/arch/opt/failure stage, and recent runs.
+- **Samples:** filterable verified sample explorer with a split-island inspector comparing `original_code` vs. `reconstructed_code`, Ghidra pseudo-C, disassembly, and `reasoning_trace`.
+- **Failures:** filterable failed jobs grouped by stage with full error output.
+
+**Run with Docker Compose** (bound to `127.0.0.1:8000` by default; override with `UI_PORT`):
+
+```bash
+docker compose up -d ui
+```
+
+**Or run locally for development:**
+
+```bash
+pip install -e '.[ui]'
+python -m src.ui_server --output-dir output --port 8000
+
+# In a second terminal:
+cd web && npm install && npm run dev
+```
+
 ## Configuration
 
 Every setting in [`src/config.py`](src/config.py) can be configured via **CLI flags**, **environment variables / `.env`**, or a **TOML file** passed with `--config`. Put **secrets** in `.env` and **repeatable run settings** in a `.toml` preset.
@@ -216,15 +240,19 @@ docker compose run --rm -e HF_TOKEN="hf_..." \
 
 ```text
 OpenDecompile/
-├── compose.yaml                     # Cross-platform Docker Compose (pipeline, export, test)
+├── compose.yaml                     # Cross-platform Docker Compose (pipeline, export, test, ui)
 ├── .env.example                     # Template for API keys, backend defaults & optional tuning
 ├── configs/
 │   ├── smoke.toml                   # Fast 4-sample sanity preset
 │   ├── local_ollama.toml            # Local Ollama / OpenAI-compatible preset
 │   └── full.toml                    # Full 6,000-sample multi-arch preset
-├── docker/Dockerfile                # Ubuntu 24.04 + Ghidra 11.2.1 + OpenJDK 21 + Clang + Rust + Zig + QEMU + Codex CLI
+├── docker/
+│   ├── Dockerfile                   # Ubuntu 24.04 + Ghidra 11.2.1 + OpenJDK 21 + Clang + Rust + Zig + QEMU + Codex CLI
+│   └── Dockerfile.ui                # Lightweight multi-stage image for the decoupled read-only WebUI
+├── web/                             # Vite + React + TypeScript + shadcn/ui dashboard (islands layout)
 ├── src/
 │   ├── config.py                    # Typed pydantic-settings config + TOML loader
+│   ├── ui_server.py                 # Decoupled read-only FastAPI backend + SSE stream
 │   ├── compiler.py                  # Multi-arch / multi-opt compiler & stripper (C, C++, Rust, Zig)
 │   ├── ghidra_runner.py             # Ghidra Headless wrapper + complexity gate
 │   ├── ghidra_scripts/

@@ -17,3 +17,7 @@ output/
 *.parquet
 *.db
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+web/node_modules/
+web/dist/

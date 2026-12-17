@@ -451,3 +451,54 @@ def test_opt_level_normalization_cli_and_dry_run(
     assert "super-secret-value" not in captured
     assert "***set***" in captured
 
+
+def test_ui_server_readonly_and_wal_mode(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from src.ui_server import create_app
+
+    # Missing DB returns empty state without creating checkpoints.sqlite3
+    client = TestClient(create_app(output_dir=tmp_path, web_dist=tmp_path / "no-dist"))
+    assert client.get("/api/health").json() == {"status": "ok"}
+    empty = client.get("/api/overview").json()
+    assert empty["db_exists"] is False
+    assert not (tmp_path / "checkpoints.sqlite3").exists()
+
+    # Populate via CheckpointStore (verifies WAL mode and concurrent read-only access)
+    store = CheckpointStore(tmp_path / "checkpoints.sqlite3")
+    with store._connect() as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    rec = _make_record(domain="crypto", source_lang="rust", arch="aarch64", opt_level="-O2")
+    store.record_success("job_ok", rec)
+    store.record_failure(
+        job_key="job_bad",
+        domain="binary_parser",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O3",
+        stage="fuzz",
+        message="Mismatch at case 7",
+    )
+
+    ov = client.get("/api/overview").json()
+    assert ov["db_exists"] is True
+    assert ov["verified"] == 1
+    assert ov["failed"] == 1
+    assert ov["fuzz_pass_rate"] == 50.0
+    assert ov["stages"]["fuzz"] == 1
+
+    samples = client.get("/api/samples", params={"lang": "rust"}).json()
+    assert samples["total"] == 1
+    assert samples["items"][0]["job_key"] == "job_ok"
+
+    detail = client.get("/api/samples/job_ok").json()
+    assert detail["original_code"] == rec.original_code
+    assert client.get("/api/samples/does_not_exist").status_code == 404
+
+    failures = client.get("/api/failures", params={"stage": "fuzz"}).json()
+    assert failures["total"] == 1
+    assert failures["items"][0]["error_message"] == "Mismatch at case 7"
+

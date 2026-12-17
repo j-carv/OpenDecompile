@@ -11,3 +11,5 @@ build
 .env
 output
 *.parquet
+web/node_modules
+web/dist

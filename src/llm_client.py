@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -312,9 +313,16 @@ class AsyncLLMClient:
         last_error: Exception | None = None
         try:
             for attempt in range(1, self.config.llm_max_retries + 1):
+                retry_after: float | None = None
                 try:
                     resp = await self._client.post("/chat/completions", json=payload)
                     if resp.status_code in (429, 500, 502, 503, 504):
+                        raw_ra = resp.headers.get("Retry-After")
+                        if raw_ra:
+                            try:
+                                retry_after = max(0.0, min(float(raw_ra), 60.0))
+                            except ValueError:
+                                retry_after = None
                         raise LLMClientError(
                             f"Transient HTTP {resp.status_code}: {resp.text[:300]}"
                         )
@@ -334,8 +342,12 @@ class AsyncLLMClient:
                 ) as exc:
                     last_error = exc
                     if attempt < self.config.llm_max_retries:
-                        backoff = min(2.0 ** (attempt - 1), 16.0)
-                        await asyncio.sleep(backoff)
+                        base_backoff = (
+                            retry_after
+                            if retry_after is not None
+                            else min(2.0 ** (attempt - 1), 16.0)
+                        )
+                        await asyncio.sleep(base_backoff + random.uniform(0.0, 0.5))
             raise LLMClientError(
                 f"LLM call failed after {self.config.llm_max_retries} attempts: {last_error}"
             ) from last_error

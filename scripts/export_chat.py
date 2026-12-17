@@ -102,7 +102,9 @@ def _load_rows(input_path: Path) -> list[dict[str, Any]]:
             for line in input_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-    raise ValueError(f"Unsupported input format: {input_path.suffix} (use .parquet, .sqlite3, or .jsonl)")
+    raise ValueError(
+        f"Unsupported input format: {input_path.suffix} (use .parquet, .sqlite3, or .jsonl)"
+    )
 
 
 def export_chat_jsonl(

@@ -97,7 +97,9 @@ def main(argv: list[str] | None = None) -> None:
     payloads = [json.loads(p.read_text(encoding="utf-8")) for p in args.reports]
     md = render_leaderboard_markdown(payloads)
     args.output.write_text(md, encoding="utf-8")
-    Console().print(f"[bold green]Wrote leaderboard ({len(payloads)} model(s)) -> {args.output}[/bold green]")
+    Console().print(
+        f"[bold green]Wrote leaderboard ({len(payloads)} model(s)) -> {args.output}[/bold green]"
+    )
 
 
 if __name__ == "__main__":

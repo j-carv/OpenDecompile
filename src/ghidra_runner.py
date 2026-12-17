@@ -2,26 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import signal
 import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
+
 from pydantic import BaseModel, Field
 
 from src.config import PipelineConfig
 
-
 _DISASM_INSN_RE = re.compile(r"^0x[0-9a-fA-F]+:\s+(\S+)", re.MULTILINE)
 _BRANCH_MNEMONIC_PREFIXES = (
-    "j",      # x86_64 jumps (je, jne, jl, jg, jb, ja, jmp, ...)
-    "b.",     # aarch64 conditional branches (b.eq, b.ne, b.lt, ...)
-    "cbz",    # aarch64 compare-branch zero
-    "cbnz",   # aarch64 compare-branch non-zero
-    "tbz",    # aarch64 test-bit branch
-    "tbnz",   # aarch64 test-bit branch
+    "j",  # x86_64 jumps (je, jne, jl, jg, jb, ja, jmp, ...)
+    "b.",  # aarch64 conditional branches (b.eq, b.ne, b.lt, ...)
+    "cbz",  # aarch64 compare-branch zero
+    "cbnz",  # aarch64 compare-branch non-zero
+    "tbz",  # aarch64 test-bit branch
+    "tbnz",  # aarch64 test-bit branch
 )
 
 
@@ -44,9 +47,7 @@ def evaluate_complexity_gate(
     cfg = config or PipelineConfig()
     mnemonics = [m.lower() for m in _DISASM_INSN_RE.findall(result.disassembly)]
     insn_count = len(mnemonics)
-    branch_count = sum(
-        1 for m in mnemonics if m == "b" or m.startswith(_BRANCH_MNEMONIC_PREFIXES)
-    )
+    branch_count = sum(1 for m in mnemonics if m == "b" or m.startswith(_BRANCH_MNEMONIC_PREFIXES))
     pseudo_c_lines = sum(
         1
         for line in result.decompiled_c.splitlines()
@@ -154,15 +155,9 @@ class GhidraRunner:
             else target_entry_offset.strip()
         )
         depth = (
-            self.config.ghidra_max_callee_depth
-            if max_callee_depth is None
-            else max_callee_depth
+            self.config.ghidra_max_callee_depth if max_callee_depth is None else max_callee_depth
         )
-        timeout = (
-            self.config.ghidra_timeout_seconds
-            if timeout_seconds is None
-            else timeout_seconds
-        )
+        timeout = self.config.ghidra_timeout_seconds if timeout_seconds is None else timeout_seconds
 
         run_id = uuid.uuid4().hex[:12]
         start_time = time.monotonic()
@@ -193,15 +188,20 @@ class GhidraRunner:
                 "-deleteProject",
             ]
 
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
+                stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.communicate(timeout=5)
                 raise GhidraTimeoutError(
                     f"Ghidra analyzeHeadless timed out after {timeout}s on {binary_path.name}"
                 ) from exc
@@ -209,8 +209,8 @@ class GhidraRunner:
             elapsed = time.monotonic() - start_time
 
             if proc.returncode != 0 or not output_json.is_file():
-                stderr_tail = "\n".join(proc.stderr.splitlines()[-40:])
-                stdout_tail = "\n".join(proc.stdout.splitlines()[-40:])
+                stderr_tail = "\n".join(stderr.splitlines()[-40:])
+                stdout_tail = "\n".join(stdout.splitlines()[-40:])
                 raise GhidraError(
                     f"Ghidra analyzeHeadless failed (exit {proc.returncode}) on {binary_path.name}.\n"
                     f"STDOUT (tail):\n{stdout_tail}\n"

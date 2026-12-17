@@ -13,7 +13,6 @@ from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
 from src.fuzzer_oracle import ChaCha8Rng, FuzzerOracle, generate_fuzz_inputs
 from src.ghidra_runner import GhidraRunner
 
-
 SAMPLE_PACKET_PARSER_C = r"""
 #include <stddef.h>
 #include <stdint.h>

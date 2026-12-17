@@ -57,9 +57,7 @@ def compute_dataset_stats(db_path: Path) -> dict[str, Any]:
         branches: list[int] = []
         code_lines: list[int] = []
 
-        for row in conn.execute(
-            "SELECT status, error_stage, record_json FROM pipeline_runs"
-        ):
+        for row in conn.execute("SELECT status, error_stage, record_json FROM pipeline_runs"):
             status = str(row["status"])
             status_counts[status] += 1
             if status == "failed" and row["error_stage"]:

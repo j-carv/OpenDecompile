@@ -1,0 +1,29 @@
+# Full multi-language, multi-architecture, multi-optimization dataset generation preset.
+# Usage: docker compose run --rm pipeline --config configs/full.toml
+# Set your backend, API key, and models in .env or pass CLI overrides.
+
+num_samples = 6000
+start_index = 0
+langs = ["c", "cpp", "rust", "zig"]
+archs = ["x86_64", "aarch64"]
+opt_levels = ["O0", "O1", "Os", "O2", "O3"]
+abi_kind = "multi_fn_callgraph"
+
+generator_reasoning_effort = "none"
+reconstructor_reasoning_effort = "medium"
+
+llm_workers = 20
+cpu_workers = 3
+min_free_disk_gb = 5.0
+
+# Anti-triviality quality gate
+min_disasm_instructions = 35
+min_pseudo_c_lines = 18
+min_branch_instructions = 3
+
+# Differential fuzzer oracle (2,000 total cases per candidate)
+fuzz_deterministic_cases = 200
+fuzz_random_cases = 1800
+
+test_ratio = 0.1
+export_parquet = true

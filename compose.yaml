@@ -1,0 +1,31 @@
+x-pipeline-base: &pipeline-base
+  image: ghidra-re-dataset
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    GHIDRA_RE_OUTPUT_DIR: /workspace/output
+  volumes:
+    - ./output:/workspace/output
+    - ./configs:/workspace/configs:ro
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  cpus: "${DOCKER_CPUS:-4}"
+  mem_limit: "${DOCKER_MEMORY:-8g}"
+
+services:
+  pipeline:
+    <<: *pipeline-base
+    entrypoint: ["python", "-m", "scripts.run_pipeline"]
+
+  export:
+    <<: *pipeline-base
+    entrypoint: ["python", "-m", "scripts.run_pipeline", "--export-only"]
+
+  test:
+    <<: *pipeline-base
+    entrypoint: []
+    command: ["pytest", "tests"]

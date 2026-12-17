@@ -101,6 +101,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -e ".[dev]"
 
 COPY prompts ./prompts
+COPY configs ./configs
 COPY scripts ./scripts
 COPY tests ./tests
 

@@ -1,0 +1,18 @@
+# Fast, low-cost sanity check preset (C on x86_64 -O2, reduced fuzz budget).
+# Usage: docker compose run --rm pipeline --config configs/smoke.toml
+# Secrets (API keys) and backend/model live in .env or CLI flags.
+
+num_samples = 4
+domains = ["binary_parser"]
+langs = ["c"]
+archs = ["x86_64"]
+opt_levels = ["O2"]
+
+llm_workers = 2
+cpu_workers = 1
+
+# Lighter fuzzing for quick verification of your API key & toolchain
+fuzz_deterministic_cases = 50
+fuzz_random_cases = 200
+
+export_parquet = true

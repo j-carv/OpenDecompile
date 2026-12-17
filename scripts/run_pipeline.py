@@ -8,6 +8,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
 from rich.live import Live
@@ -20,10 +21,13 @@ from src.config import (
     AbiKind,
     Architecture,
     CompilerToolchain,
+    Domain,
     LLMBackend,
     OptLevel,
     PipelineConfig,
     SourceLang,
+    load_config,
+    normalize_opt_level,
 )
 from src.exporter import (
     CheckpointStore,
@@ -34,7 +38,7 @@ from src.exporter import (
     push_dataset_to_hub,
 )
 from src.fuzzer_oracle import FuzzerOracle
-from src.generator import Domain, SourceGenerator
+from src.generator import SourceGenerator
 from src.ghidra_runner import GhidraError, GhidraRunner, evaluate_complexity_gate
 from src.llm_client import AsyncLLMClient, LLMClientError
 from src.reconstructor import CodeReconstructor
@@ -367,27 +371,69 @@ async def execute_job(
             metrics.verified += 1
 
 
+def build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
+    """Resolve PipelineConfig from --config TOML, .env, env vars, and explicit CLI flags."""
+    overrides: dict[str, Any] = {
+        "llm_backend": args.backend,
+        "generator_model": args.generator_model or args.model,
+        "reconstructor_model": args.reconstructor_model or args.model,
+        "generator_reasoning_effort": args.generator_effort,
+        "reconstructor_reasoning_effort": args.reconstructor_effort,
+        "min_free_disk_gb": args.min_free_disk_gb,
+        "num_samples": args.num_samples,
+        "start_index": args.start_index,
+        "domains": args.domains,
+        "langs": args.langs,
+        "archs": args.archs,
+        "opt_levels": args.opt_levels,
+        "abi_kind": args.abi_kind,
+        "workers": args.workers,
+        "llm_workers": args.llm_workers,
+        "cpu_workers": args.cpu_workers,
+        "output_dir": args.output_dir,
+        "test_ratio": args.test_ratio,
+        "retry_failed": args.retry_failed,
+        "export_parquet": args.export_parquet,
+        "push_to_hub": args.push_to_hub,
+        "hub_private": args.hub_private,
+    }
+    return load_config(args.config, cli_overrides=overrides)
+
+
+def _render_config_summary(
+    config: PipelineConfig,
+    *,
+    config_path: Path | None,
+    total_jobs: int,
+    already_verified: int,
+    pending: int,
+    free_disk_gb: float,
+) -> Panel:
+    """Build a Rich panel displaying the resolved configuration (with secrets masked)."""
+    table = Table(show_header=True, header_style="bold cyan", expand=True)
+    table.add_column("Setting", style="bold")
+    table.add_column("Resolved Value")
+    if config_path is not None:
+        table.add_row("Config File", str(config_path))
+    for key, value in config.redacted_summary_rows():
+        table.add_row(key, value)
+    table.add_section()
+    table.add_row("Planned Jobs", str(total_jobs))
+    table.add_row("Already Verified", str(already_verified))
+    table.add_row("Pending Jobs", str(pending))
+    table.add_row(
+        "Free Disk Space",
+        f"{free_disk_gb:.2f} GB (min={config.min_free_disk_gb:.1f} GB)",
+    )
+    return Panel(table, title="Resolved Configuration (Dry Run)", border_style="cyan")
+
+
 async def run_pipeline(args: argparse.Namespace) -> None:
     """Coordinate concurrent worker execution, checkpointing, and Parquet export."""
     console = Console()
-    config = PipelineConfig()
-    if args.backend:
-        config.llm_backend = LLMBackend(args.backend)
-    if args.model:
-        config.generator_model = args.model
-        config.reconstructor_model = args.model
-    if args.generator_model:
-        config.generator_model = args.generator_model
-    if args.reconstructor_model:
-        config.reconstructor_model = args.reconstructor_model
-    if args.generator_effort:
-        config.generator_reasoning_effort = args.generator_effort
-    if args.reconstructor_effort:
-        config.reconstructor_reasoning_effort = args.reconstructor_effort
-    if args.min_free_disk_gb is not None:
-        config.min_free_disk_gb = args.min_free_disk_gb
+    config = build_config_from_args(args)
 
-    output_dir = Path(args.output_dir)
+    output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     store = CheckpointStore(output_dir / "checkpoints.sqlite3")
 
@@ -399,31 +445,34 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         if verified_records:
             export_records_to_jsonl(verified_records, output_dir / "verified_samples.jsonl")
             summary = export_dataset_to_parquet(
-                verified_records, output_dir, test_ratio=args.test_ratio
+                verified_records, output_dir, test_ratio=config.test_ratio
             )
             console.print(
                 f"[bold green]Exported Parquet:[/bold green] "
                 f"{summary.deduplicated_records} unique records "
                 f"(train={summary.train_count}, test={summary.test_count})"
             )
-            if args.push_to_hub:
+            if config.push_to_hub:
                 readme = Path(__file__).resolve().parent.parent / "dataset_card" / "README.md"
-                push_dataset_to_hub(output_dir, args.push_to_hub, readme_path=readme)
-                console.print(f"[bold green]Uploaded to HF Hub:[/bold green] {args.push_to_hub}")
+                push_dataset_to_hub(
+                    output_dir,
+                    config.push_to_hub,
+                    readme_path=readme,
+                    private=config.hub_private,
+                )
+                console.print(
+                    f"[bold green]Uploaded to HF Hub:[/bold green] {config.push_to_hub}"
+                )
         return
 
-    domains = [Domain(d) for d in args.domains]
-    langs = [SourceLang(lang) for lang in args.langs]
-    archs = [Architecture(a) for a in args.archs]
-    opt_levels = [OptLevel(o) for o in args.opt_levels]
-
     jobs = build_job_plan(
-        num_samples=args.num_samples,
-        domains=domains,
-        langs=langs,
-        archs=archs,
-        opt_levels=opt_levels,
-        start_index=args.start_index,
+        num_samples=config.num_samples,
+        domains=list(config.domains),
+        langs=list(config.langs),
+        archs=list(config.archs),
+        opt_levels=list(config.opt_levels),
+        start_index=config.start_index,
+        abi_kind=config.abi_kind,
     )
 
     metrics = LiveMetrics(
@@ -435,24 +484,28 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         status = store.get_status(job.job_key)
         if status == "verified":
             metrics.skipped_cached += 1
-        elif status == "failed" and not args.retry_failed:
+        elif status == "failed" and not config.retry_failed:
             continue
         else:
             pending_jobs.append(job)
 
     if args.dry_run:
         console.print(
-            f"[bold cyan]Dry run:[/bold cyan] {len(jobs)} total jobs planned, "
-            f"{metrics.skipped_cached} already verified, {len(pending_jobs)} pending. "
-            f"Backend={config.llm_backend.value}, Model={config.generator_model}, "
-            f"FreeDisk={metrics.free_disk_gb:.2f} GB (min={config.min_free_disk_gb:.1f} GB)."
+            _render_config_summary(
+                config,
+                config_path=args.config,
+                total_jobs=len(jobs),
+                already_verified=metrics.skipped_cached,
+                pending=len(pending_jobs),
+                free_disk_gb=metrics.free_disk_gb,
+            )
         )
         return
 
     ghidra_runner = GhidraRunner(config)
     fuzzer_oracle = FuzzerOracle(config)
-    llm_workers = args.llm_workers or args.workers
-    cpu_workers = args.cpu_workers or min(3, max(1, args.workers))
+    llm_workers = config.resolved_llm_workers
+    cpu_workers = config.resolved_cpu_workers
     job_semaphore = asyncio.Semaphore(max(llm_workers, cpu_workers))
     llm_semaphore = asyncio.Semaphore(llm_workers)
     cpu_semaphore = asyncio.Semaphore(cpu_workers)
@@ -518,12 +571,12 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         f"Total verified records in checkpoint DB: {len(verified_records)}"
     )
 
-    if verified_records and args.export_parquet:
+    if verified_records and config.export_parquet:
         export_records_to_jsonl(verified_records, output_dir / "verified_samples.jsonl")
         summary = export_dataset_to_parquet(
             verified_records,
             output_dir,
-            test_ratio=args.test_ratio,
+            test_ratio=config.test_ratio,
         )
         console.print(
             f"[bold cyan]Exported Parquet:[/bold cyan] "
@@ -533,66 +586,108 @@ async def run_pipeline(args: argparse.Namespace) -> None:
             f"test={summary.test_count} ({summary.test_parquet})"
         )
 
-        if args.push_to_hub:
+        if config.push_to_hub:
             readme = Path(__file__).resolve().parent.parent / "dataset_card" / "README.md"
-            push_dataset_to_hub(output_dir, args.push_to_hub, readme_path=readme)
-            console.print(f"[bold green]Uploaded dataset to HF Hub:[/bold green] {args.push_to_hub}")
+            push_dataset_to_hub(
+                output_dir,
+                config.push_to_hub,
+                readme_path=readme,
+                private=config.hub_private,
+            )
+            console.print(
+                f"[bold green]Uploaded dataset to HF Hub:[/bold green] {config.push_to_hub}"
+            )
 
 
-def parse_args() -> argparse.Namespace:
+def _parse_opt_level_arg(value: str) -> OptLevel:
+    try:
+        return normalize_opt_level(value)
+    except ValueError as exc:
+        valid = ", ".join(o.value.lstrip("-") for o in OptLevel)
+        raise argparse.ArgumentTypeError(
+            f"Invalid optimization level {value!r}; choose from {valid} (leading '-' optional)."
+        ) from exc
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run the verified Ghidra decompilation synthetic dataset pipeline."
+        description=(
+            "Run the verified Ghidra decompilation synthetic dataset pipeline. "
+            "Precedence: CLI flags > env vars > .env > --config TOML > defaults."
+        )
     )
-    parser.add_argument("--num-samples", type=int, default=100, help="Number of jobs to plan.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional TOML config file (e.g. configs/smoke.toml).",
+    )
+    parser.add_argument(
+        "--num-samples", type=int, default=None, help="Number of jobs to plan (default: 100)."
+    )
     parser.add_argument(
         "--start-index",
         type=int,
-        default=0,
-        help="Starting source index (useful for sharding across multiple machines/VMs).",
+        default=None,
+        help="Starting source index for sharding across multiple machines/VMs (default: 0).",
     )
     parser.add_argument(
         "--domains",
         nargs="+",
-        default=[d.value for d in Domain],
+        default=None,
         choices=[d.value for d in Domain],
+        help="Subset of domains to generate (default: all 12).",
     )
     parser.add_argument(
         "--langs",
         nargs="+",
-        default=[lang.value for lang in SourceLang],
+        default=None,
         choices=[lang.value for lang in SourceLang],
+        help="Subset of source languages to generate (default: all 4).",
     )
     parser.add_argument(
         "--archs",
         nargs="+",
-        default=[Architecture.X86_64.value, Architecture.AARCH64.value],
+        default=None,
         choices=[a.value for a in Architecture],
+        help="Target architectures (default: x86_64 aarch64).",
     )
     parser.add_argument(
         "--opt-levels",
         nargs="+",
-        default=[o.value for o in OptLevel],
-        choices=[o.value for o in OptLevel],
+        type=_parse_opt_level_arg,
+        default=None,
+        metavar="OPT",
+        help="Optimization levels, e.g. O2 O3 (leading '-' optional; also accepts --opt-levels=-O2).",
     )
-    parser.add_argument("--workers", type=int, default=8, help="Default concurrency.")
+    parser.add_argument(
+        "--abi-kind",
+        type=str,
+        default=None,
+        choices=[a.value for a in AbiKind],
+        help="ABI contract family for target_fn (default: multi_fn_callgraph).",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=None, help="Default concurrency (default: 8)."
+    )
     parser.add_argument(
         "--llm-workers",
         type=int,
         default=None,
-        help="Max concurrent LLM/Codex CLI calls (network-bound; e.g. 8-12).",
+        help="Max concurrent LLM/Codex CLI calls (network-bound; defaults to --workers).",
     )
     parser.add_argument(
         "--cpu-workers",
         type=int,
         default=None,
-        help="Max concurrent Ghidra/Compiler/Fuzzer tasks (CPU/RAM-bound; e.g. 2-3).",
+        help="Max concurrent Ghidra/Compiler/Fuzzer tasks (defaults to min(3, --workers)).",
     )
     parser.add_argument(
         "--backend",
         type=str,
         default=None,
         choices=[b.value for b in LLMBackend],
-        help="LLM backend override (openai_api or codex_cli).",
+        help="LLM backend override (openai_api, openrouter, or codex_cli).",
     )
     parser.add_argument(
         "--model",
@@ -607,12 +702,14 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         choices=["none", "low", "medium", "high", "xhigh", "max"],
+        help="Reasoning effort for source generation (used by codex_cli and openrouter).",
     )
     parser.add_argument(
         "--reconstructor-effort",
         type=str,
         default=None,
         choices=["none", "low", "medium", "high", "xhigh", "max"],
+        help="Reasoning effort for reconstruction (used by codex_cli and openrouter).",
     )
     parser.add_argument(
         "--export-only",
@@ -623,21 +720,50 @@ def parse_args() -> argparse.Namespace:
         "--min-free-disk-gb",
         type=float,
         default=None,
-        help="Stop scheduling new jobs if free disk drops below this threshold in GB.",
+        help="Stop scheduling new jobs if free disk drops below this threshold in GB (default: 5.0).",
     )
-    parser.add_argument("--output-dir", type=str, default="output", help="Output directory.")
-    parser.add_argument("--test-ratio", type=float, default=0.1, help="Stratified test split ratio.")
-    parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed jobs.")
+    parser.add_argument(
+        "--output-dir", type=Path, default=None, help="Output directory (default: output)."
+    )
+    parser.add_argument(
+        "--test-ratio",
+        type=float,
+        default=None,
+        help="Stratified test split ratio (default: 0.1).",
+    )
+    parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        default=None,
+        help="Retry previously failed jobs.",
+    )
     parser.add_argument(
         "--no-export-parquet",
         dest="export_parquet",
         action="store_false",
-        default=True,
+        default=None,
         help="Skip Parquet export at completion.",
     )
+    parser.add_argument(
+        "--export-parquet",
+        dest="export_parquet",
+        action="store_true",
+        default=None,
+        help="Force Parquet export at completion (overrides config/env).",
+    )
     parser.add_argument("--push-to-hub", type=str, default=None, help="Optional HF Hub repo_id.")
-    parser.add_argument("--dry-run", action="store_true", help="Plan jobs and exit without running.")
-    return parser.parse_args()
+    parser.add_argument(
+        "--hub-private",
+        action="store_true",
+        default=None,
+        help="Create the HF Hub dataset repo as private when uploading.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved configuration and job plan, then exit without running.",
+    )
+    return parser.parse_args(argv)
 
 
 def main() -> None:

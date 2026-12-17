@@ -10,8 +10,23 @@ import pyarrow.parquet as pq
 import pytest
 from pydantic import BaseModel
 
-from scripts.run_pipeline import build_job_plan, get_free_disk_gb
-from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
+from scripts.run_pipeline import (
+    build_config_from_args,
+    build_job_plan,
+    get_free_disk_gb,
+    parse_args,
+    run_pipeline,
+)
+from src.config import (
+    AbiKind,
+    Architecture,
+    LLMBackend,
+    OptLevel,
+    PipelineConfig,
+    SourceLang,
+    load_config,
+    normalize_opt_level,
+)
 from src.exporter import (
     PARQUET_SCHEMA,
     CheckpointStore,
@@ -309,3 +324,130 @@ def test_v2_domains_and_multicompiler_job_plan() -> None:
     compilers_x86 = {j.compiler.value for j in jobs if j.arch == Architecture.X86_64}
     assert compilers_x86 == {"clang", "gcc"}
     assert jobs[0].sample_index == 10
+
+
+def test_load_config_precedence_and_dotenv_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml_file = tmp_path / "run.toml"
+    toml_file.write_text(
+        "\n".join(
+            [
+                "num_samples = 42",
+                'generator_model = "toml-gen"',
+                'reconstructor_model = "toml-rec"',
+                "llm_workers = 4",
+                'opt_levels = ["O2", "-Os"]',
+                "min_disasm_instructions = 55",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "OPENROUTER_API_KEY=sk-or-from-dotenv",
+                "GHIDRA_RE_GENERATOR_MODEL=dotenv-gen",
+                "GHIDRA_RE_LLM_WORKERS=6",
+                "GHIDRA_RE_LANGS=c,rust",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("GHIDRA_RE_OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("GHIDRA_RE_LLM_WORKERS", "12")
+
+    cfg = load_config(
+        toml_file,
+        cli_overrides={"reconstructor_model": "cli-rec", "num_samples": None},
+        env_file=env_file,
+    )
+    # TOML wins over default
+    assert cfg.num_samples == 42
+    assert cfg.min_disasm_instructions == 55
+    assert cfg.opt_levels == [OptLevel.O2, OptLevel.OS]
+    # .env wins over TOML (and bare OPENROUTER_API_KEY works without GHIDRA_RE_ prefix)
+    assert cfg.openrouter_api_key == "sk-or-from-dotenv"
+    assert cfg.generator_model == "dotenv-gen"
+    assert cfg.langs == [SourceLang.C, SourceLang.RUST]
+    # Shell env wins over .env
+    assert cfg.llm_workers == 12
+    # CLI wins over everything
+    assert cfg.reconstructor_model == "cli-rec"
+
+    # Secrets are masked in redacted summary
+    summary = dict(cfg.redacted_summary_rows())
+    assert summary["OpenRouter API Key"] == "***set***"
+    assert "sk-or-from-dotenv" not in str(summary)
+    assert summary["LLM API Key"] == "(not set)"
+
+
+def test_load_config_errors_and_starter_presets(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "missing.toml", env_file=None)
+
+    bad_toml = tmp_path / "bad.toml"
+    bad_toml.write_text("not_a_real_setting = 123\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown config key"):
+        load_config(bad_toml, env_file=None)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    presets = sorted((repo_root / "configs").glob("*.toml"))
+    assert {p.name for p in presets} == {"full.toml", "local_ollama.toml", "smoke.toml"}
+    for preset in presets:
+        loaded = load_config(preset, env_file=None)
+        assert loaded.num_samples >= 1
+        assert loaded.resolved_llm_workers >= 1
+        assert loaded.resolved_cpu_workers >= 1
+
+
+def test_opt_level_normalization_cli_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert normalize_opt_level("O2") == OptLevel.O2
+    assert normalize_opt_level("-o3") == OptLevel.O3
+    assert normalize_opt_level("os") == OptLevel.OS
+    with pytest.raises(ValueError):
+        normalize_opt_level("O9")
+
+    toml_file = tmp_path / "preset.toml"
+    toml_file.write_text(
+        'num_samples = 6\nlangs = ["c"]\nabi_kind = "buffer"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GHIDRA_RE_LLM_API_KEY", "super-secret-value")
+
+    args = parse_args(
+        [
+            "--config",
+            str(toml_file),
+            "--opt-levels",
+            "O2",
+            "Os",
+            "--model",
+            "shared-model",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--dry-run",
+        ]
+    )
+    cfg = build_config_from_args(args)
+    assert cfg.num_samples == 6
+    assert cfg.abi_kind == AbiKind.BUFFER
+    assert cfg.opt_levels == [OptLevel.O2, OptLevel.OS]
+    assert cfg.generator_model == "shared-model"
+    assert cfg.reconstructor_model == "shared-model"
+
+    # Leading-dash form also works with '='
+    args_dash = parse_args(["--opt-levels=-O3"])
+    assert args_dash.opt_levels == [OptLevel.O3]
+
+    asyncio.run(run_pipeline(args))
+    captured = capsys.readouterr().out
+    assert "Resolved Configuration" in captured
+    assert "super-secret-value" not in captured
+    assert "***set***" in captured
+

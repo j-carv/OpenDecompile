@@ -783,3 +783,84 @@ def test_export_chat_eval_summary_and_compiler_flags(tmp_path: Path) -> None:
     assert cfg.enable_lto is True
     assert cfg.extra_c_flags == ["-fno-unwind-tables", "-fvisibility=hidden"]
 
+
+def test_corpus_obfuscation_decompilers_leaderboard_grpo_and_playground(tmp_path: Path) -> None:
+    import base64
+
+    from examples.train_grpo import extract_code_from_completion
+    from scripts.render_leaderboard import render_leaderboard_markdown
+    from src.config import DecompilerBackend
+    from src.corpus_seeder import load_corpus_seeds
+    from src.decompiler_backends import AngrDecompiler, Radare2Decompiler, create_decompiler
+    from src.ghidra_runner import GhidraRunner
+    from src.obfuscator import obfuscate_c_source
+
+    # 1. Corpus seeder
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    (corpus_dir / "good.c").write_text("int32_t target_fn(void) { return 0; }\n", encoding="utf-8")
+    (corpus_dir / "skip.c").write_text("int helper(void) { return 1; }\n", encoding="utf-8")
+    seeds = load_corpus_seeds(corpus_dir, langs=[SourceLang.C])
+    assert len(seeds) == 1
+    assert seeds[0].path.name == "good.c"
+
+    # 2. Deterministic obfuscation
+    orig_c = "int32_t target_fn(const uint8_t *in_buf, size_t in_len) {\n    return 0;\n}\n"
+    obf1 = obfuscate_c_source(orig_c, seed_key="k1")
+    obf2 = obfuscate_c_source(orig_c, seed_key="k1")
+    assert obf1 == obf2
+    assert "_obf_p" in obf1
+
+    # 3. Multi-decompiler backend factory
+    assert isinstance(create_decompiler(PipelineConfig()), GhidraRunner)
+    assert isinstance(
+        create_decompiler(PipelineConfig(decompiler_backend=DecompilerBackend.RADARE2)),
+        Radare2Decompiler,
+    )
+    assert isinstance(
+        create_decompiler(PipelineConfig(decompiler_backend=DecompilerBackend.ANGR)),
+        AngrDecompiler,
+    )
+
+    # 4. Leaderboard renderer
+    md = render_leaderboard_markdown(
+        [
+            {
+                "model": "model-a",
+                "summary": {"evaluated": 2, "pass_at_1": 50.0},
+                "results": [
+                    {"arch": "x86_64", "source_lang": "c", "opt_level": "-O2", "status": "passed"},
+                    {"arch": "aarch64", "source_lang": "rust", "opt_level": "-O3", "status": "failed_fuzz"},
+                ],
+            }
+        ]
+    )
+    assert "`model-a`" in md
+    assert "**50.0%**" in md
+
+    # 5. GRPO completion code extraction
+    extracted = extract_code_from_completion(
+        "<think>step 1</think>\n```c\nint32_t target_fn(void) { return 0; }\n```"
+    )
+    assert extracted == "int32_t target_fn(void) { return 0; }"
+
+    # 6. Playground read-only default (403 when disabled) & PE/ELF format detection
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from src.ui_server import _detect_binary_format, create_app
+
+    assert _detect_binary_format(b"MZ\x90\x00") == "PE (.exe/.dll)"
+    assert _detect_binary_format(b"\x7fELF\x02\x01") == "ELF (.so/.o/bin)"
+
+    client = TestClient(create_app(output_dir=tmp_path, web_dist=tmp_path / "no-dist", enable_playground=False))
+    st = client.get("/api/playground/status").json()
+    assert st["enabled"] is False
+    assert ".exe" in st["supported_formats"]
+
+    resp = client.post(
+        "/api/playground/analyze",
+        json={"filename": "test.exe", "content_b64": base64.b64encode(b"MZ\x90\x00").decode()},
+    )
+    assert resp.status_code == 403
+

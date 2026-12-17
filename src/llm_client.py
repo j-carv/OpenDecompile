@@ -99,7 +99,11 @@ def extract_opencode_json_text(raw_stdout: str) -> str:
         if not isinstance(event, dict):
             continue
         part = event.get("part")
-        if event.get("type") == "text" and isinstance(part, dict) and isinstance(part.get("text"), str):
+        if (
+            event.get("type") == "text"
+            and isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+        ):
             chunks.append(part["text"])
         elif isinstance(event.get("text"), str):
             chunks.append(event["text"])

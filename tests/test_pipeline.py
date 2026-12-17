@@ -634,3 +634,89 @@ def test_reconstructor_repair_feedback_and_new_cli_flags() -> None:
 
     asyncio.run(_run())
 
+
+def test_merge_checkpoints_and_dataset_stats(tmp_path: Path) -> None:
+    from scripts.dataset_stats import compute_dataset_stats
+    from scripts.merge_checkpoints import merge_checkpoint_dbs
+
+    db_a = tmp_path / "shard_a.sqlite3"
+    db_b = tmp_path / "shard_b.sqlite3"
+    merged = tmp_path / "merged.sqlite3"
+
+    store_a = CheckpointStore(db_a)
+    store_b = CheckpointStore(db_b)
+
+    rec1 = _make_record(source_group_id="g1", domain="crypto", source_lang="c", arch="x86_64", opt_level="-O2")
+    rec2 = _make_record(
+        source_group_id="g2",
+        domain="compression",
+        source_lang="rust",
+        arch="aarch64",
+        opt_level="-O3",
+        pseudo_c="int FUN_00102000(int x) { return x * 2; }",
+    )
+    store_a.record_failure(
+        job_key="job_shared",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O2",
+        stage="fuzz",
+        message="mismatch",
+    )
+    store_a.save_cached_source(source_group_id="g1", domain="crypto", source_lang="c", source_code="/* a */")
+
+    # Shard B has a verified record for job_shared — must win over Shard A's failed row
+    store_b.record_success("job_shared", rec1)
+    store_b.record_success("job_only_b", rec2)
+    store_b.save_cached_source(source_group_id="g2", domain="compression", source_lang="rust", source_code="/* b */")
+
+    summary = merge_checkpoint_dbs([db_a, db_b], merged)
+    assert summary.sources_merged == 2
+    assert summary.runs_inserted == 2
+    assert summary.runs_updated == 1
+    assert summary.cached_sources_merged == 2
+
+    merged_store = CheckpointStore(merged)
+    assert merged_store.get_status("job_shared") == "verified"
+    assert merged_store.get_status("job_only_b") == "verified"
+    assert merged_store.get_cached_source("g1") == "/* a */"
+    assert merged_store.get_cached_source("g2") == "/* b */"
+
+    stats = compute_dataset_stats(merged)
+    assert stats["verified"] == 2
+    assert stats["failed"] == 0
+    assert stats["unique_source_groups"] == 2
+    assert stats["by_lang"] == {"c": 1, "rust": 1}
+    assert stats["disasm_instructions"]["p50"] == 48
+
+
+def test_multi_abi_kinds_and_preflight_checks(tmp_path: Path) -> None:
+    from scripts.run_pipeline import run_preflight_checks
+
+    args = parse_args(["--abi-kinds", "buffer", "multi_fn_callgraph", "io_vtable"])
+    cfg = build_config_from_args(args)
+    assert cfg.resolved_abi_kinds == [
+        AbiKind.BUFFER,
+        AbiKind.MULTI_FN_CALLGRAPH,
+        AbiKind.IO_VTABLE,
+    ]
+    jobs = build_job_plan(
+        num_samples=6,
+        domains=[Domain.BINARY_PARSER],
+        langs=[SourceLang.RUST],
+        archs=[Architecture.X86_64],
+        opt_levels=[OptLevel.O2],
+        abi_kinds=cfg.resolved_abi_kinds,
+    )
+    assert [j.abi_kind for j in jobs[:3]] == [
+        AbiKind.BUFFER,
+        AbiKind.MULTI_FN_CALLGRAPH,
+        AbiKind.IO_VTABLE,
+    ]
+
+    checks = dict((name, ok) for name, ok, _ in run_preflight_checks(cfg, tmp_path))
+    assert "Ghidra analyzeHeadless" in checks
+    assert "Free disk space" in checks
+    assert checks["Free disk space"] is True
+

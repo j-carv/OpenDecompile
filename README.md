@@ -139,6 +139,7 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | `--archs` | `GHIDRA_RE_ARCHS` | `archs` | `x86_64,aarch64` | Target architectures |
 | `--opt-levels` | `GHIDRA_RE_OPT_LEVELS` | `opt_levels` | `O0,O1,Os,O2,O3` | Optimization levels (leading `-` optional) |
 | `--abi-kind` | `GHIDRA_RE_ABI_KIND` | `abi_kind` | `multi_fn_callgraph` | `buffer`, `multi_fn_callgraph`, or `io_vtable` |
+| `--abi-kinds` | `GHIDRA_RE_ABI_KINDS` | `abi_kinds` | `None` | Mix multiple ABI families across sources (overrides `abi_kind`) |
 | `--workers` | `GHIDRA_RE_WORKERS` | `workers` | `8` | Base concurrency when split limits aren't set |
 | `--llm-workers` | `GHIDRA_RE_LLM_WORKERS` | `llm_workers` | `workers` | Max concurrent LLM / Codex CLI calls |
 | `--cpu-workers` | `GHIDRA_RE_CPU_WORKERS` | `cpu_workers` | `min(3, workers)` | Max concurrent Ghidra / compiler / fuzzer tasks |
@@ -152,6 +153,7 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | `--push-to-hub` | `GHIDRA_RE_PUSH_TO_HUB` | `push_to_hub` | `None` | Upload exported Parquet splits to a HF Hub dataset repo (uses `HF_TOKEN`) |
 | `--hub-private` | `GHIDRA_RE_HUB_PRIVATE` | `hub_private` | `false` | Create the HF Hub dataset repo as private |
 | `--min-free-disk-gb` | `GHIDRA_RE_MIN_FREE_DISK_GB` | `min_free_disk_gb` | `5.0` | Stop scheduling new jobs below this free disk threshold |
+| `--check` | — | — | `false` | Run pre-flight checks (Ghidra, compilers, QEMU, disk, API key) and exit |
 | `--dry-run` | — | — | `false` | Print resolved config and job counts, then exit |
 
 <details>

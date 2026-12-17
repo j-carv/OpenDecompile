@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import os
 import shutil
+import signal
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,14 +116,17 @@ def build_job_plan(
     opt_levels: list[OptLevel],
     start_index: int = 0,
     abi_kind: AbiKind = AbiKind.MULTI_FN_CALLGRAPH,
+    abi_kinds: list[AbiKind] | None = None,
 ) -> list[PipelineJob]:
     """Build a balanced job plan multiplying each unique algorithm across arch x compiler x opt."""
     jobs: list[PipelineJob] = []
     source_combos = [(domain, lang) for domain in domains for lang in langs]
+    abis = abi_kinds if abi_kinds else [abi_kind]
 
     source_idx = start_index
     while len(jobs) < num_samples:
         domain, lang = source_combos[source_idx % len(source_combos)]
+        chosen_abi = abis[source_idx % len(abis)]
         source_group_id = f"v2_src{source_idx:05d}_{domain.value}_{lang.value}"
         for arch in archs:
             for tc in _toolchains_for(lang, arch):
@@ -139,7 +146,7 @@ def build_job_plan(
                             compiler=tc,
                             arch=arch,
                             opt_level=opt,
-                            abi_kind=abi_kind,
+                            abi_kind=chosen_abi,
                         )
                     )
         source_idx += 1
@@ -420,6 +427,7 @@ def build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         "archs": args.archs,
         "opt_levels": args.opt_levels,
         "abi_kind": args.abi_kind,
+        "abi_kinds": args.abi_kinds,
         "workers": args.workers,
         "llm_workers": args.llm_workers,
         "cpu_workers": args.cpu_workers,
@@ -433,6 +441,71 @@ def build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         "hub_private": args.hub_private,
     }
     return load_config(args.config, cli_overrides=overrides)
+
+
+def run_preflight_checks(config: PipelineConfig, output_dir: Path) -> list[tuple[str, bool, str]]:
+    """Verify Ghidra, required compilers/QEMU, disk space, and LLM credentials before running."""
+    checks: list[tuple[str, bool, str]] = []
+
+    ghidra_bin = config.analyze_headless_path
+    ghidra_ok = ghidra_bin.is_file() and os.access(ghidra_bin, os.X_OK)
+    checks.append(("Ghidra analyzeHeadless", ghidra_ok, str(ghidra_bin)))
+
+    # Required compiler binaries for selected langs x archs
+    required_bins: list[tuple[str, str]] = []
+    if SourceLang.C in config.langs:
+        if Architecture.X86_64 in config.archs:
+            required_bins.append(("C (x86_64 clang)", config.c_compiler_x86_64))
+            required_bins.append(("C (x86_64 gcc)", config.c_compiler_x86_64_gcc))
+        if Architecture.AARCH64 in config.archs:
+            required_bins.append(("C (aarch64)", config.c_compiler_aarch64))
+    if SourceLang.CPP in config.langs:
+        if Architecture.X86_64 in config.archs:
+            required_bins.append(("C++ (x86_64 clang++)", config.cpp_compiler_x86_64))
+            required_bins.append(("C++ (x86_64 g++)", config.cpp_compiler_x86_64_gcc))
+        if Architecture.AARCH64 in config.archs:
+            required_bins.append(("C++ (aarch64)", config.cpp_compiler_aarch64))
+    if SourceLang.RUST in config.langs:
+        required_bins.append(("Rust (rustc)", config.rust_compiler))
+    if SourceLang.ZIG in config.langs:
+        required_bins.append(("Zig", config.zig_compiler))
+    if Architecture.AARCH64 in config.archs:
+        required_bins.append(("QEMU aarch64", config.qemu_aarch64_bin))
+
+    for label, binary in required_bins:
+        resolved = shutil.which(binary)
+        checks.append((label, resolved is not None, resolved or f"not found on PATH ({binary})"))
+
+    free_gb = get_free_disk_gb(output_dir)
+    checks.append(
+        (
+            "Free disk space",
+            free_gb >= config.min_free_disk_gb,
+            f"{free_gb:.2f} GB (min {config.min_free_disk_gb:.1f} GB)",
+        )
+    )
+
+    if config.llm_backend == LLMBackend.OPENROUTER:
+        key_ok = bool(config.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY"))
+        checks.append(
+            ("OpenRouter API key", key_ok, "configured" if key_ok else "missing OPENROUTER_API_KEY")
+        )
+    elif config.llm_backend == LLMBackend.OPENAI_API:
+        key_ok = bool(config.llm_api_key)
+        checks.append(
+            (
+                "OpenAI-compatible API key",
+                key_ok,
+                f"configured ({config.llm_base_url})" if key_ok else "missing GHIDRA_RE_LLM_API_KEY",
+            )
+        )
+    else:
+        codex_path = shutil.which(config.codex_cli_bin)
+        checks.append(
+            ("Codex CLI", codex_path is not None, codex_path or f"not found ({config.codex_cli_bin})")
+        )
+
+    return checks
 
 
 def _render_config_summary(
@@ -500,6 +573,22 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                 )
         return
 
+    if args.check:
+        results = run_preflight_checks(config, output_dir)
+        table = Table(title="Pre-flight Checks", show_header=True, header_style="bold cyan")
+        table.add_column("Check", style="bold")
+        table.add_column("Status")
+        table.add_column("Detail")
+        all_ok = True
+        for name, ok, detail in results:
+            if not ok:
+                all_ok = False
+            table.add_row(name, "[green]OK[/green]" if ok else "[red]MISSING[/red]", detail)
+        console.print(table)
+        if not all_ok:
+            sys.exit(1)
+        return
+
     jobs = build_job_plan(
         num_samples=config.num_samples,
         domains=list(config.domains),
@@ -508,6 +597,7 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         opt_levels=list(config.opt_levels),
         start_index=config.start_index,
         abi_kind=config.abi_kind,
+        abi_kinds=config.resolved_abi_kinds,
     )
 
     metrics = LiveMetrics(
@@ -554,7 +644,19 @@ async def run_pipeline(args: argparse.Namespace) -> None:
     export_lock = asyncio.Lock()
     source_locks: dict[str, asyncio.Lock] = {}
     stop_event = asyncio.Event()
+    interrupted = False
     last_exported_verified = 0
+
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown() -> None:
+        nonlocal interrupted
+        interrupted = True
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, _request_shutdown)
 
     progress = Progress(
         SpinnerColumn(),
@@ -624,6 +726,11 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         with Live(_render_dashboard(metrics, progress), console=console, refresh_per_second=4) as live:
             await asyncio.gather(*(_worker(job, live) for job in pending_jobs))
 
+    if interrupted:
+        console.print(
+            "[bold yellow]Graceful shutdown requested:[/bold yellow] "
+            "stopped scheduling new jobs; all completed checkpoints were preserved."
+        )
     if metrics.disk_stopped:
         console.print(
             f"[bold red]Stopped early by disk safety guard:[/bold red] "
@@ -731,7 +838,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         choices=[a.value for a in AbiKind],
-        help="ABI contract family for target_fn (default: multi_fn_callgraph).",
+        help="Default ABI contract family for target_fn (default: multi_fn_callgraph).",
+    )
+    parser.add_argument(
+        "--abi-kinds",
+        nargs="+",
+        default=None,
+        choices=[a.value for a in AbiKind],
+        help="Mix multiple ABI families across sources (e.g. buffer multi_fn_callgraph io_vtable).",
     )
     parser.add_argument(
         "--workers", type=int, default=None, help="Default concurrency (default: 8)."
@@ -835,6 +949,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=None,
         help="Create the HF Hub dataset repo as private when uploading.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Run pre-flight checks (Ghidra, compilers, QEMU, disk, API key) and exit.",
     )
     parser.add_argument(
         "--dry-run",

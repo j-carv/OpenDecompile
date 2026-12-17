@@ -61,8 +61,14 @@ Every verified sample goes through a closed-loop deterministic verification cycl
 > .\scripts\run_docker.ps1 -Config configs/smoke.toml -DryRun
 > .\scripts\run_docker.ps1 -Config configs/full.toml -Backend openrouter
 > .\scripts\run_docker.ps1 -Backend codex_cli -Config configs/full.toml
+> .\scripts\run_docker.ps1 -Config configs/opencode_free.toml -OutputDir output_v2
+> .\scripts\run_docker.ps1 -Backend opencode_cli -GeneratorModel opencode-go/deepseek-v4.1-flash -ReconstructorModel opencode-go/deepseek-v4.1-flash
 > .\scripts\run_docker.ps1 -ExportOnly
 > ```
+
+> **OpenCode CLI (Free Tier & OpenCode Go):** `opencode_cli` runs `opencode run --format json` headlessly.
+> - **Free tier:** use `configs/opencode_free.toml` (or run `docker run --rm ghidra-re-dataset opencode models` to list currently available free-tier models such as `opencode/big-pickle`).
+> - **OpenCode Go subscription:** target models with the `opencode-go/` prefix (e.g. `opencode-go/deepseek-v4.1-flash`, `opencode-go/kimi-k3`) with your local OpenCode auth or `OPENCODE_API_KEY` (or use `--backend opencode_zen` with `GHIDRA_RE_OPENCODE_ZEN_BASE_URL=https://opencode.ai/inference/openai/v1`).
 
 > **Codex CLI (ChatGPT subscription) via Docker Compose:** Mount `~/.codex/auth.json` read-only:
 >
@@ -116,6 +122,7 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | --- | --- | --- |
 | [`configs/smoke.toml`](configs/smoke.toml) | Fast sanity check of API key & toolchain | 4 samples, `c` / `x86_64` / `O2`, `binary_parser`, 250 fuzz cases |
 | [`configs/local_ollama.toml`](configs/local_ollama.toml) | Local Ollama / OpenAI-compatible server | `openai_api` at `host.docker.internal:11434/v1`, `qwen2.5-coder:14b`, 2 LLM / 2 CPU workers |
+| [`configs/opencode_free.toml`](configs/opencode_free.toml) | OpenCode CLI free-tier / Go models | `opencode_cli` (`opencode run --format json`), `opencode/big-pickle`, 4 LLM / 3 CPU workers |
 | [`configs/full.toml`](configs/full.toml) | Production multi-arch dataset generation | 6,000 samples, all 4 langs, both archs, all 5 opt levels, 20 LLM / 3 CPU workers, 2,000 fuzz cases |
 
 ### Common Options
@@ -123,7 +130,7 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | CLI Flag | Env Var (`GHIDRA_RE_*`) | TOML Key | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--config PATH` | — | — | `None` | Optional TOML config file |
-| `--backend` | `GHIDRA_RE_LLM_BACKEND` | `llm_backend` | `openai_api` | `openai_api`, `openrouter`, or `codex_cli` |
+| `--backend` | `GHIDRA_RE_LLM_BACKEND` | `llm_backend` | `openai_api` | `openai_api`, `openrouter`, `codex_cli`, `opencode_cli`, or `opencode_zen` |
 | `--model` | — | — | — | Sets both generator and reconstructor models |
 | `--generator-model` | `GHIDRA_RE_GENERATOR_MODEL` | `generator_model` | `gpt-6-luna` | Model for canonical source generation |
 | `--reconstructor-model` | `GHIDRA_RE_RECONSTRUCTOR_MODEL` | `reconstructor_model` | `gpt-6-luna` | Model for reasoning trace & reconstruction |
@@ -132,6 +139,7 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | — | `GHIDRA_RE_LLM_BASE_URL` | `llm_base_url` | `https://api.openai.com/v1` | Base URL for `openai_api` backend |
 | — | `GHIDRA_RE_LLM_API_KEY` | `llm_api_key` | `""` | API key for `openai_api` backend |
 | — | `OPENROUTER_API_KEY` (or `GHIDRA_RE_OPENROUTER_API_KEY`) | `openrouter_api_key` | `""` | API key for `openrouter` backend |
+| — | `OPENCODE_API_KEY` (or `GHIDRA_RE_OPENCODE_API_KEY`) | `opencode_api_key` | `""` | API key for `opencode_zen` / `opencode_cli` (optional for free-tier CLI models) |
 | `--num-samples` | `GHIDRA_RE_NUM_SAMPLES` | `num_samples` | `100` | Total number of jobs to plan |
 | `--start-index` | `GHIDRA_RE_START_INDEX` | `start_index` | `0` | Starting source index (for sharding across machines) |
 | `--domains` | `GHIDRA_RE_DOMAINS` | `domains` | all 12 | Subset of the 12 algorithmic domains |

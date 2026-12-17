@@ -324,6 +324,18 @@ class PipelineConfig(BaseSettings):
     qemu_aarch64_bin: str = Field(default="qemu-aarch64")
     aarch64_sysroot: Path = Field(default=Path("/usr/aarch64-linux-gnu"))
     compile_timeout_seconds: int = Field(default=60, ge=5)
+    omit_frame_pointer: bool = Field(
+        default=False,
+        description="Pass -fomit-frame-pointer when compiling C/C++ for harder, realistic binaries.",
+    )
+    enable_lto: bool = Field(
+        default=False,
+        description="Pass -flto when compiling C/C++ for aggressive cross-function optimization.",
+    )
+    extra_c_flags: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        description="Additional C/C++ compiler flags (comma-separated or JSON list in env).",
+    )
 
     # Anti-triviality quality gate (applied after Ghidra extraction)
     min_disasm_instructions: int = Field(
@@ -352,7 +364,7 @@ class PipelineConfig(BaseSettings):
     fuzz_batch_timeout_seconds: float = Field(default=30.0, gt=1.0)
     fuzz_memory_limit_mb: int = Field(default=512, ge=64)
 
-    @field_validator("domains", "langs", "archs", "abi_kinds", mode="before")
+    @field_validator("domains", "langs", "archs", "abi_kinds", "extra_c_flags", mode="before")
     @classmethod
     def _coerce_list_fields(cls, value: Any) -> Any:
         if value is None:

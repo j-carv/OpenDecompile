@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Download, Search, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { DiffView } from "@/components/DiffView";
 import { EmptyState } from "@/components/EmptyState";
@@ -53,6 +53,7 @@ export function SamplesView({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("compare");
   const [compareMode, setCompareMode] = useState<"split" | "diff">("split");
   const [wrap, setWrap] = useState(false);
+  const [copiedInfo, setCopiedInfo] = useState(false);
 
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
@@ -531,6 +532,56 @@ export function SamplesView({
                     {formatNumber(detail.branch_count)} branches
                   </span>
                 )}
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snippet = [
+                        `job_key: ${detail.job_key}`,
+                        `source_group_id: ${detail.source_group_id}`,
+                        `target: ${detail.source_lang} / ${detail.compiler ?? "?"} / ${detail.arch} / ${detail.opt_level}`,
+                        `domain: ${detail.domain} | difficulty: ${detail.difficulty ?? "?"}`,
+                      ].join("\n");
+                      void navigator.clipboard?.writeText(snippet).then(() => {
+                        setCopiedInfo(true);
+                        window.setTimeout(() => setCopiedInfo(false), 1600);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                    title="Copy sample ID and metadata for bug reports"
+                  >
+                    {copiedInfo ? (
+                      <>
+                        <Check className="size-3 text-success" strokeWidth={1.75} />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="size-3" strokeWidth={1.75} />
+                        Copy info
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const blob = new Blob([JSON.stringify(detail, null, 2)], {
+                        type: "application/json",
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${detail.job_key}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                    title="Download sample as JSON"
+                  >
+                    <Download className="size-3" strokeWidth={1.75} />
+                    JSON
+                  </button>
+                </div>
               </div>
 
               {/* Same-algorithm sibling variant switcher */}

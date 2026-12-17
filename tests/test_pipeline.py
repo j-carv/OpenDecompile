@@ -720,3 +720,56 @@ def test_multi_abi_kinds_and_preflight_checks(tmp_path: Path) -> None:
     assert "Free disk space" in checks
     assert checks["Free disk space"] is True
 
+
+def test_export_chat_eval_summary_and_compiler_flags(tmp_path: Path) -> None:
+    import json
+
+    from scripts.eval_model import EvalSampleResult, summarize_eval_results
+    from scripts.export_chat import export_chat_jsonl
+
+    store = CheckpointStore(tmp_path / "checkpoints.sqlite3")
+    rec = _make_record(domain="crypto", source_lang="c", arch="x86_64", opt_level="-O2")
+    store.record_success("job_chat", rec)
+
+    openai_out = tmp_path / "chat_openai.jsonl"
+    assert export_chat_jsonl(tmp_path / "checkpoints.sqlite3", openai_out) == 1
+    row = json.loads(openai_out.read_text(encoding="utf-8").strip())
+    assert [m["role"] for m in row["messages"]] == ["system", "user", "assistant"]
+    assert "<think>" in row["messages"][2]["content"]
+    assert "```c" in row["messages"][2]["content"]
+
+    sharegpt_out = tmp_path / "chat_sharegpt.jsonl"
+    assert (
+        export_chat_jsonl(
+            tmp_path / "checkpoints.sqlite3",
+            sharegpt_out,
+            chat_format="sharegpt",
+            include_think_tags=False,
+        )
+        == 1
+    )
+    sg = json.loads(sharegpt_out.read_text(encoding="utf-8").strip())
+    assert [m["from"] for m in sg["conversations"]] == ["system", "human", "gpt"]
+    assert "<think>" not in sg["conversations"][2]["value"]
+
+    eval_summary = summarize_eval_results(
+        [
+            EvalSampleResult("1", "crypto", "c", "x86_64", "-O2", "medium", "passed"),
+            EvalSampleResult("2", "crypto", "c", "x86_64", "-O3", "hard", "failed_fuzz", "mismatch"),
+            EvalSampleResult("3", "crypto", "c", "x86_64", "-O2", "easy", "skipped_compile", "err"),
+        ]
+    )
+    assert eval_summary["evaluated"] == 2
+    assert eval_summary["passed"] == 1
+    assert eval_summary["pass_at_1"] == 50.0
+    assert eval_summary["skipped_compile"] == 1
+
+    cfg = PipelineConfig(
+        omit_frame_pointer=True,
+        enable_lto=True,
+        extra_c_flags="-fno-unwind-tables,-fvisibility=hidden",  # type: ignore[arg-type]
+    )
+    assert cfg.omit_frame_pointer is True
+    assert cfg.enable_lto is True
+    assert cfg.extra_c_flags == ["-fno-unwind-tables", "-fvisibility=hidden"]
+

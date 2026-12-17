@@ -121,6 +121,14 @@ def compile_source_to_so(
     unstripped_so = output_dir / f"target_{arch.value}_{resolved_tc.value}_{opt_tag}.so"
     stripped_so = output_dir / f"target_{arch.value}_{resolved_tc.value}_{opt_tag}.stripped.so"
 
+    extra_flags: list[str] = []
+    if cfg.omit_frame_pointer:
+        extra_flags.append("-fomit-frame-pointer")
+    if cfg.enable_lto:
+        extra_flags.append("-flto")
+    if cfg.extra_c_flags:
+        extra_flags.extend(cfg.extra_c_flags)
+
     if source_lang == SourceLang.C:
         if arch == Architecture.AARCH64:
             compiler = cfg.c_compiler_aarch64
@@ -137,6 +145,7 @@ def compile_source_to_so(
             "-Wall",
             "-Wextra",
             "-fno-ident",
+            *extra_flags,
             str(src_path),
             "-o",
             str(unstripped_so),
@@ -159,6 +168,7 @@ def compile_source_to_so(
             "-Wall",
             "-Wextra",
             "-fno-ident",
+            *extra_flags,
             str(src_path),
             "-o",
             str(unstripped_so),

@@ -63,6 +63,8 @@ class CodeReconstructor:
         arch: Architecture,
         opt_level: OptLevel,
         temperature: float = 0.2,
+        repair_feedback: str | None = None,
+        previous_code: str | None = None,
     ) -> ReconstructionResult:
         """Produce a technical reasoning trace and clean source code from stripped Ghidra output."""
         abi_sig, lang_label = _ABI_MAP[source_lang]
@@ -75,6 +77,15 @@ class CodeReconstructor:
             .replace("{ghidra_pseudo_c}", decomp.decompiled_c)
             .replace("{disassembly}", decomp.disassembly)
         )
+        if repair_feedback:
+            prev_block = f"\n\nPrevious candidate code:\n```\n{previous_code}\n```" if previous_code else ""
+            user_prompt += (
+                "\n\n## Previous Verification Failure (Fix This)\n"
+                "Your previous reconstruction failed verification with the following diagnostic:\n"
+                f"```\n{repair_feedback}\n```"
+                f"{prev_block}\n\n"
+                "Fix the bug while preserving the exact ABI and bit-for-bit behavior."
+            )
 
         raw = await self.llm_client.complete_json(
             model=self.config.reconstructor_model,

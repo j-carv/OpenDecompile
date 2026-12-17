@@ -188,6 +188,17 @@ class PipelineConfig(BaseSettings):
         default=True,
         description="Export deduplicated Parquet/JSONL splits when the pipeline finishes.",
     )
+    export_every: int = Field(
+        default=0,
+        ge=0,
+        description="Auto-export a Parquet/JSONL snapshot every N newly verified samples (0 disables).",
+    )
+    max_repair_attempts: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description="Optional failure-guided self-repair retries when reconstruction fails fuzzing/ASan.",
+    )
     push_to_hub: str | None = Field(
         default=None,
         description="Optional Hugging Face Hub dataset repo_id to upload exported Parquet files.",

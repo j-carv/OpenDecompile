@@ -7,7 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { api, type FailureItem, type PaginatedResponse } from "@/lib/api";
+import {
+  api,
+  type FailureItem,
+  type GroupedFailuresResponse,
+  type PaginatedResponse,
+} from "@/lib/api";
 import { cn, formatNumber, formatRelativeTime } from "@/lib/utils";
 
 interface FailuresViewProps {
@@ -26,6 +31,12 @@ function stageVariant(stage: string | null): "destructive" | "warning" | "neutra
   return "destructive";
 }
 
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 export function FailuresView({
   selectedJobKey,
   onSelectJobKey,
@@ -33,6 +44,7 @@ export function FailuresView({
   onStageChange,
   refreshTick,
 }: FailuresViewProps) {
+  const [mode, setMode] = useState<"list" | "grouped">("list");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lang, setLang] = useState("");
@@ -40,6 +52,7 @@ export function FailuresView({
   const [offset, setOffset] = useState(0);
 
   const [list, setList] = useState<PaginatedResponse<FailureItem> | null>(null);
+  const [grouped, setGrouped] = useState<GroupedFailuresResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,16 +93,44 @@ export function FailuresView({
   }, [debouncedSearch, initialStage, lang, arch, offset, refreshTick]);
 
   useEffect(() => {
+    if (mode !== "grouped") return;
+    const controller = new AbortController();
+    api
+      .groupedFailures({ q: debouncedSearch, stage: initialStage, lang, arch }, controller.signal)
+      .then((res) => setGrouped(res))
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError(err instanceof Error ? err.message : "Failed to group failures");
+      });
+    return () => controller.abort();
+  }, [mode, debouncedSearch, initialStage, lang, arch, refreshTick]);
+
+  const items = list?.items ?? [];
+
+  useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
       if (e.key === "Escape" && selectedJobKey) {
         onSelectJobKey(null);
+        return;
+      }
+      if (mode !== "list" || items.length === 0) return;
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const idx = selectedJobKey ? items.findIndex((i) => i.job_key === selectedJobKey) : -1;
+        const next = items[Math.min(items.length - 1, idx + 1)];
+        if (next) onSelectJobKey(next.job_key);
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const idx = selectedJobKey ? items.findIndex((i) => i.job_key === selectedJobKey) : items.length;
+        const prev = items[Math.max(0, idx - 1)];
+        if (prev) onSelectJobKey(prev.job_key);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedJobKey, onSelectJobKey]);
+  }, [items, mode, selectedJobKey, onSelectJobKey]);
 
-  const items = list?.items ?? [];
   const total = list?.total ?? 0;
   const selected = items.find((i) => i.job_key === selectedJobKey) ?? null;
   const hasFilters = Boolean(search || initialStage || lang || arch);
@@ -113,7 +154,7 @@ export function FailuresView({
           selectedJobKey ? "hidden w-full shrink-0 lg:flex lg:w-[340px] xl:w-[360px]" : "flex-1"
         )}
       >
-        <header className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3.5">
+        <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5">
           <div className="flex items-baseline gap-2">
             <h1 className="text-xs font-semibold text-foreground">Failures</h1>
             {list?.db_exists && (
@@ -122,11 +163,39 @@ export function FailuresView({
               </span>
             )}
           </div>
-          {hasFilters && (
-            <Button variant="ghost" size="sm" onClick={clearFilters} className="h-6 px-2 text-xs">
-              Clear
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {hasFilters && (
+              <Button variant="ghost" size="sm" onClick={clearFilters} className="h-6 px-2 text-xs">
+                Clear
+              </Button>
+            )}
+            <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMode("list")}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                  mode === "list"
+                    ? "bg-island text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                List
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("grouped")}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                  mode === "grouped"
+                    ? "bg-island text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                Grouped
+              </button>
+            </div>
+          </div>
         </header>
 
         <div
@@ -214,6 +283,42 @@ export function FailuresView({
             title="No failures recorded"
             description="Failed jobs and their stage diagnostics will appear here once the pipeline starts."
           />
+        ) : mode === "grouped" ? (
+          (grouped?.groups.length ?? 0) === 0 ? (
+            <EmptyState
+              title="No matching failure groups"
+              description={hasFilters ? "Try clearing one or more filters." : "Zero failed jobs."}
+            />
+          ) : (
+            <div className="code-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-border">
+              {(grouped?.groups ?? []).map((g) => (
+                <button
+                  key={`${g.stage}:${g.signature}`}
+                  type="button"
+                  onClick={() => {
+                    onSelectJobKey(g.sample_job_key);
+                  }}
+                  className="block w-full px-3.5 py-2.5 text-left transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-medium tabular-nums text-primary">
+                        {formatNumber(g.count)}×
+                      </span>
+                      <Badge variant={stageVariant(g.stage)}>{g.stage}</Badge>
+                    </div>
+                    <span className="font-mono text-[10px] tabular-nums text-subtle-foreground">
+                      {formatRelativeTime(g.last_seen)}
+                    </span>
+                  </div>
+                  <p className="mt-1 truncate font-mono text-xs text-foreground">{g.signature}</p>
+                  <p className="mt-0.5 truncate font-mono text-[10px] text-subtle-foreground">
+                    e.g. {g.sample_job_key}
+                  </p>
+                </button>
+              ))}
+            </div>
+          )
         ) : items.length === 0 ? (
           <EmptyState
             title="No matching failures"
@@ -264,7 +369,7 @@ export function FailuresView({
           </div>
         )}
 
-        {total > PAGE_SIZE && (
+        {mode === "list" && total > PAGE_SIZE && (
           <footer className="flex h-9 shrink-0 items-center justify-between border-t border-border px-3 text-xs text-muted-foreground">
             <span className="font-mono text-[11px] tabular-nums">
               {formatNumber(start)}–{formatNumber(end)} of {formatNumber(total)}
@@ -338,6 +443,7 @@ export function FailuresView({
               <CodeBlock
                 label="Error output"
                 code={selected.error_message || "No diagnostic message recorded."}
+                showLineNumbers={false}
               />
             </>
           ) : (

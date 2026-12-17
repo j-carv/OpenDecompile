@@ -4,6 +4,13 @@ export interface BreakdownRow {
   failed: number;
 }
 
+export interface MatrixCell {
+  lang: string;
+  bucket: string;
+  verified: number;
+  failed: number;
+}
+
 export interface RecentRun {
   job_key: string;
   domain: string;
@@ -35,11 +42,14 @@ export interface OverviewData {
   total: number;
   cached_sources: number;
   fuzz_pass_rate: number | null;
+  throughput_per_min: number | null;
   last_updated: string | null;
   stages: Record<string, number>;
   by_lang: BreakdownRow[];
   by_arch: BreakdownRow[];
   by_opt: BreakdownRow[];
+  matrix_lang_opt: MatrixCell[];
+  matrix_lang_arch: MatrixCell[];
   active: ActiveRun[];
   recent: RecentRun[];
 }
@@ -60,6 +70,14 @@ export interface SampleSummary {
   num_functions: number | null;
 }
 
+export interface SiblingVariant {
+  job_key: string;
+  arch: string;
+  opt_level: string;
+  compiler: string | null;
+  difficulty: string | null;
+}
+
 export interface SampleDetail extends SampleSummary {
   id: string;
   source_group_id: string;
@@ -69,6 +87,7 @@ export interface SampleDetail extends SampleSummary {
   reasoning_trace: string;
   reconstructed_code: string;
   original_code: string;
+  siblings?: SiblingVariant[];
 }
 
 export interface FailureItem {
@@ -80,6 +99,20 @@ export interface FailureItem {
   error_stage: string | null;
   error_message: string | null;
   updated_at: string;
+}
+
+export interface FailureGroup {
+  stage: string;
+  signature: string;
+  count: number;
+  sample_job_key: string;
+  last_seen: string;
+}
+
+export interface GroupedFailuresResponse {
+  db_exists: boolean;
+  total_failures: number;
+  groups: FailureGroup[];
 }
 
 export interface PaginatedResponse<T> {
@@ -135,4 +168,6 @@ export const api = {
     fetchJson<SampleDetail>(`/api/samples/${encodeURIComponent(jobKey)}`, signal),
   failures: (query: ListQuery, signal?: AbortSignal) =>
     fetchJson<PaginatedResponse<FailureItem>>(`/api/failures${buildParams(query)}`, signal),
+  groupedFailures: (query: ListQuery, signal?: AbortSignal) =>
+    fetchJson<GroupedFailuresResponse>(`/api/failures/grouped${buildParams(query)}`, signal),
 };

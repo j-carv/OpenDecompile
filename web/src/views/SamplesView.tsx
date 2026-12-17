@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
+import { DiffView } from "@/components/DiffView";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,14 +11,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type PaginatedResponse, type SampleDetail, type SampleSummary } from "@/lib/api";
 import { cn, formatNumber, formatRelativeTime } from "@/lib/utils";
+import type { SampleFilterPatch } from "@/views/OverviewView";
 
 interface SamplesViewProps {
   selectedJobKey: string | null;
   onSelectJobKey: (jobKey: string | null) => void;
+  initialFilter?: SampleFilterPatch | null;
+  onConsumeInitialFilter?: () => void;
   refreshTick: number;
 }
 
 const PAGE_SIZE = 40;
+type InspectorTab = "compare" | "pseudo" | "disasm" | "reasoning";
 
 function difficultyVariant(diff: string | null): "neutral" | "warning" | "accent" {
   if (diff === "hard") return "accent";
@@ -25,13 +30,33 @@ function difficultyVariant(diff: string | null): "neutral" | "warning" | "accent
   return "neutral";
 }
 
-export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: SamplesViewProps) {
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+export function SamplesView({
+  selectedJobKey,
+  onSelectJobKey,
+  initialFilter,
+  onConsumeInitialFilter,
+  refreshTick,
+}: SamplesViewProps) {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lang, setLang] = useState("");
   const [arch, setArch] = useState("");
   const [optLevel, setOptLevel] = useState("");
   const [offset, setOffset] = useState(0);
+
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("compare");
+  const [compareMode, setCompareMode] = useState<"split" | "diff">("split");
+  const [wrap, setWrap] = useState(false);
+
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef<HTMLDivElement | null>(null);
+  const syncingScrollRef = useRef(false);
 
   const [list, setList] = useState<PaginatedResponse<SampleSummary> | null>(null);
   const [listLoading, setListLoading] = useState(true);
@@ -40,6 +65,15 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
   const [detail, setDetail] = useState<SampleDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!initialFilter) return;
+    setLang(initialFilter.lang ?? "");
+    setArch(initialFilter.arch ?? "");
+    setOptLevel(initialFilter.opt_level ?? "");
+    setOffset(0);
+    onConsumeInitialFilter?.();
+  }, [initialFilter, onConsumeInitialFilter]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -98,18 +132,56 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
     return () => controller.abort();
   }, [selectedJobKey]);
 
+  const items = list?.items ?? [];
+
+  // Keyboard-first IDE navigation: j/k (or arrows), 1-4 tabs, w wrap, Escape close
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+
       if (e.key === "Escape" && selectedJobKey) {
         onSelectJobKey(null);
+        return;
+      }
+      if ((e.key === "j" || e.key === "ArrowDown") && items.length > 0) {
+        e.preventDefault();
+        const idx = selectedJobKey ? items.findIndex((i) => i.job_key === selectedJobKey) : -1;
+        const next = items[Math.min(items.length - 1, idx + 1)];
+        if (next) onSelectJobKey(next.job_key);
+        return;
+      }
+      if ((e.key === "k" || e.key === "ArrowUp") && items.length > 0) {
+        e.preventDefault();
+        const idx = selectedJobKey ? items.findIndex((i) => i.job_key === selectedJobKey) : items.length;
+        const prev = items[Math.max(0, idx - 1)];
+        if (prev) onSelectJobKey(prev.job_key);
+        return;
+      }
+      if (selectedJobKey) {
+        if (e.key === "1") setInspectorTab("compare");
+        else if (e.key === "2") setInspectorTab("pseudo");
+        else if (e.key === "3") setInspectorTab("disasm");
+        else if (e.key === "4") setInspectorTab("reasoning");
+        else if (e.key === "w") setWrap((w) => !w);
+        else if (e.key === "d" && inspectorTab === "compare") {
+          setCompareMode((m) => (m === "split" ? "diff" : "split"));
+        }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedJobKey, onSelectJobKey]);
+  }, [items, selectedJobKey, onSelectJobKey, inspectorTab]);
+
+  function syncScroll(source: HTMLDivElement, target: HTMLDivElement | null) {
+    if (!target || syncingScrollRef.current) return;
+    syncingScrollRef.current = true;
+    target.scrollTop = source.scrollTop;
+    window.requestAnimationFrame(() => {
+      syncingScrollRef.current = false;
+    });
+  }
 
   const hasFilters = Boolean(search || lang || arch || optLevel);
-  const items = list?.items ?? [];
   const total = list?.total ?? 0;
   const start = total === 0 ? 0 : offset + 1;
   const end = Math.min(total, offset + items.length);
@@ -122,6 +194,8 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
     setOptLevel("");
     setOffset(0);
   }
+
+  const siblings = detail?.siblings ?? [];
 
   return (
     <div className="flex h-full min-h-0 flex-1 gap-1.5">
@@ -359,7 +433,11 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
               />
             </>
           ) : (
-            <Tabs defaultValue="compare" className="flex min-h-0 flex-1 flex-col">
+            <Tabs
+              value={inspectorTab}
+              onValueChange={(v) => setInspectorTab(v as InspectorTab)}
+              className="flex min-h-0 flex-1 flex-col"
+            >
               {/* Integrated IDE editor tab bar */}
               <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-3">
                 <div className="flex h-full min-w-0 items-center gap-2">
@@ -380,9 +458,34 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
                   </TabsList>
                 </div>
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="hidden truncate font-mono text-[11px] text-subtle-foreground xl:inline">
-                    {detail.job_key}
-                  </span>
+                  {inspectorTab === "compare" && (
+                    <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setCompareMode("split")}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                          compareMode === "split"
+                            ? "bg-island text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        Split
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCompareMode("diff")}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                          compareMode === "diff"
+                            ? "bg-island text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        Diff
+                      </button>
+                    </div>
+                  )}
                   <Button
                     variant="ghost"
                     size="icon"
@@ -394,7 +497,7 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
                 </div>
               </header>
 
-              {/* Single clean metadata strip (replaces 9-badge pill soup) */}
+              {/* Single clean metadata strip */}
               <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface/40 px-3.5 py-1.5 text-[11px] text-muted-foreground">
                 <Badge variant="success">verified</Badge>
                 <span className="font-mono text-foreground">
@@ -430,47 +533,101 @@ export function SamplesView({ selectedJobKey, onSelectJobKey, refreshTick }: Sam
                 )}
               </div>
 
-                <TabsContent
-                  value="compare"
-                  className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border xl:grid-cols-2 xl:divide-x xl:divide-y-0"
-                >
-                  <CodeBlock
-                    label="Original source"
-                    code={detail.original_code}
-                    language={detail.source_lang}
-                  />
-                  <CodeBlock
-                    label="Reconstructed source"
-                    code={detail.reconstructed_code}
-                    language={detail.source_lang}
-                  />
-                </TabsContent>
+              {/* Same-algorithm sibling variant switcher */}
+              {siblings.length > 1 && (
+                <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border px-3.5 py-1.5 text-[11px]">
+                  <span className="shrink-0 text-subtle-foreground">Variants:</span>
+                  {siblings.map((sib) => {
+                    const isCurrent = sib.job_key === detail.job_key;
+                    const label = [sib.arch, sib.compiler, sib.opt_level]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <button
+                        key={sib.job_key}
+                        type="button"
+                        onClick={() => onSelectJobKey(sib.job_key)}
+                        className={cn(
+                          "shrink-0 rounded px-2 py-0.5 font-mono transition-colors cursor-pointer",
+                          isCurrent
+                            ? "bg-selection text-foreground font-medium"
+                            : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
-                <TabsContent value="pseudo" className="flex min-h-0 flex-1 flex-col">
-                  <CodeBlock
-                    label="Ghidra pseudo-C (stripped)"
-                    code={detail.ghidra_pseudo_c}
-                    language="c"
+              <TabsContent
+                value="compare"
+                className={cn(
+                  "min-h-0 flex-1",
+                  compareMode === "split"
+                    ? "grid grid-cols-1 divide-y divide-border xl:grid-cols-2 xl:divide-x xl:divide-y-0"
+                    : "flex flex-col"
+                )}
+              >
+                {compareMode === "split" ? (
+                  <>
+                    <CodeBlock
+                      label="Original source"
+                      code={detail.original_code}
+                      language={detail.source_lang}
+                      wrap={wrap}
+                      onToggleWrap={() => setWrap((w) => !w)}
+                      scrollRef={leftScrollRef}
+                      onScroll={(e) => syncScroll(e.currentTarget, rightScrollRef.current)}
+                    />
+                    <CodeBlock
+                      label="Reconstructed source"
+                      code={detail.reconstructed_code}
+                      language={detail.source_lang}
+                      wrap={wrap}
+                      onToggleWrap={() => setWrap((w) => !w)}
+                      scrollRef={rightScrollRef}
+                      onScroll={(e) => syncScroll(e.currentTarget, leftScrollRef.current)}
+                    />
+                  </>
+                ) : (
+                  <DiffView
+                    original={detail.original_code}
+                    reconstructed={detail.reconstructed_code}
                   />
-                </TabsContent>
+                )}
+              </TabsContent>
 
-                <TabsContent value="disasm" className="flex min-h-0 flex-1 flex-col">
-                  <CodeBlock
-                    label={`Disassembly (${detail.arch})`}
-                    code={detail.disassembly}
-                    language={detail.arch === "aarch64" ? "armasm" : "x86asm"}
-                  />
-                </TabsContent>
+              <TabsContent value="pseudo" className="flex min-h-0 flex-1 flex-col">
+                <CodeBlock
+                  label="Ghidra pseudo-C (stripped)"
+                  code={detail.ghidra_pseudo_c}
+                  language="c"
+                  wrap={wrap}
+                  onToggleWrap={() => setWrap((w) => !w)}
+                />
+              </TabsContent>
 
-                <TabsContent
-                  value="reasoning"
-                  className="code-scroll min-h-0 flex-1 overflow-y-auto bg-canvas/55 p-6"
-                >
-                  <div className="max-w-[72ch] whitespace-pre-wrap text-[13.5px] leading-[1.7] text-foreground">
-                    {detail.reasoning_trace || "No reasoning trace recorded."}
-                  </div>
-                </TabsContent>
-              </Tabs>
+              <TabsContent value="disasm" className="flex min-h-0 flex-1 flex-col">
+                <CodeBlock
+                  label={`Disassembly (${detail.arch})`}
+                  code={detail.disassembly}
+                  language={detail.arch === "aarch64" ? "armasm" : "x86asm"}
+                  wrap={wrap}
+                  onToggleWrap={() => setWrap((w) => !w)}
+                />
+              </TabsContent>
+
+              <TabsContent
+                value="reasoning"
+                className="code-scroll min-h-0 flex-1 overflow-y-auto bg-canvas/55 p-6"
+              >
+                <div className="max-w-[72ch] whitespace-pre-wrap text-[13.5px] leading-[1.7] text-foreground">
+                  {detail.reasoning_trace || "No reasoning trace recorded."}
+                </div>
+              </TabsContent>
+            </Tabs>
           )}
         </section>
       )}

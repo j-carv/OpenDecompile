@@ -4,8 +4,14 @@ import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { BreakdownRow, OverviewData } from "@/lib/api";
-import { formatNumber, formatRelativeTime } from "@/lib/utils";
+import type { BreakdownRow, MatrixCell, OverviewData } from "@/lib/api";
+import { cn, formatNumber, formatRelativeTime } from "@/lib/utils";
+
+export interface SampleFilterPatch {
+  lang?: string;
+  arch?: string;
+  opt_level?: string;
+}
 
 interface OverviewViewProps {
   data: OverviewData | null;
@@ -14,9 +20,10 @@ interface OverviewViewProps {
   onOpenSample: (jobKey: string) => void;
   onOpenFailure: (jobKey: string) => void;
   onSelectStage: (stage: string) => void;
+  onFilterSamples: (filter: SampleFilterPatch) => void;
 }
 
-type BreakdownTab = "lang" | "arch" | "opt" | "stage";
+type BreakdownTab = "lang" | "arch" | "opt" | "matrix" | "stage";
 
 const PIPELINE_STAGES = ["generate", "compile", "ghidra", "reconstruct", "fuzz"] as const;
 
@@ -41,7 +48,13 @@ function StageSteps({ stage }: { stage: string | null }) {
   );
 }
 
-function BreakdownList({ rows }: { rows: BreakdownRow[] }) {
+function BreakdownList({
+  rows,
+  onSelect,
+}: {
+  rows: BreakdownRow[];
+  onSelect?: (name: string) => void;
+}) {
   const maxTotal = Math.max(1, ...rows.map((r) => r.verified + r.failed));
   if (rows.length === 0) {
     return <p className="px-4 py-6 text-xs text-muted-foreground">No records yet.</p>;
@@ -52,9 +65,11 @@ function BreakdownList({ rows }: { rows: BreakdownRow[] }) {
         const total = row.verified + row.failed;
         const pct = total > 0 ? Math.round((row.verified / total) * 100) : 0;
         return (
-          <div
+          <button
             key={row.name}
-            className="grid grid-cols-[72px_1fr_92px_40px] items-center gap-3 px-4 py-2 text-xs"
+            type="button"
+            onClick={() => onSelect?.(row.name)}
+            className="grid w-full grid-cols-[72px_1fr_92px_40px] items-center gap-3 px-4 py-2 text-left text-xs transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
           >
             <span className="truncate font-mono text-foreground">{row.name}</span>
             <div className="flex h-1 w-full overflow-hidden rounded-full bg-surface">
@@ -76,9 +91,113 @@ function BreakdownList({ rows }: { rows: BreakdownRow[] }) {
             <span className="text-right font-mono text-[11px] tabular-nums text-subtle-foreground">
               {pct}%
             </span>
-          </div>
+          </button>
         );
       })}
+    </div>
+  );
+}
+
+function MatrixTable({
+  cells,
+  axis,
+  onAxisChange,
+  onPick,
+}: {
+  cells: MatrixCell[];
+  axis: "opt" | "arch";
+  onAxisChange: (axis: "opt" | "arch") => void;
+  onPick: (lang: string, bucket: string) => void;
+}) {
+  const langs = Array.from(new Set(cells.map((c) => c.lang))).sort();
+  const buckets = Array.from(new Set(cells.map((c) => c.bucket))).sort();
+  const lookup = new Map(cells.map((c) => [`${c.lang}\0${c.bucket}`, c]));
+
+  return (
+    <div>
+      <div className="flex items-center justify-between border-b border-border px-4 py-1.5 text-[11px] text-subtle-foreground">
+        <span>Pass rate by language</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onAxisChange("opt")}
+            className={cn(
+              "rounded px-1.5 py-0.5 font-mono transition-colors cursor-pointer",
+              axis === "opt" ? "bg-selection text-foreground" : "hover:text-foreground"
+            )}
+          >
+            × opt
+          </button>
+          <button
+            type="button"
+            onClick={() => onAxisChange("arch")}
+            className={cn(
+              "rounded px-1.5 py-0.5 font-mono transition-colors cursor-pointer",
+              axis === "arch" ? "bg-selection text-foreground" : "hover:text-foreground"
+            )}
+          >
+            × arch
+          </button>
+        </div>
+      </div>
+      {langs.length === 0 ? (
+        <p className="px-4 py-6 text-xs text-muted-foreground">No matrix data yet.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left font-mono text-[11px]">
+            <thead>
+              <tr className="border-b border-border text-subtle-foreground">
+                <th className="py-1.5 pl-4 pr-2 font-medium">lang</th>
+                {buckets.map((b) => (
+                  <th key={b} className="px-2 py-1.5 text-right font-medium">
+                    {b}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {langs.map((lang) => (
+                <tr key={lang}>
+                  <td className="py-1.5 pl-4 pr-2 text-foreground">{lang}</td>
+                  {buckets.map((b) => {
+                    const cell = lookup.get(`${lang}\0${b}`);
+                    if (!cell) {
+                      return (
+                        <td key={b} className="px-2 py-1.5 text-right text-subtle-foreground">
+                          —
+                        </td>
+                      );
+                    }
+                    const total = cell.verified + cell.failed;
+                    const pct = total > 0 ? Math.round((cell.verified / total) * 100) : 0;
+                    const tint =
+                      pct >= 75
+                        ? "bg-success-soft text-success"
+                        : pct >= 40
+                          ? "bg-warning-soft text-warning"
+                          : "bg-destructive-soft text-destructive";
+                    return (
+                      <td key={b} className="p-1 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onPick(lang, b)}
+                          title={`${lang} ${b}: ${cell.verified}/${total} verified`}
+                          className={cn(
+                            "w-full rounded px-1.5 py-0.5 text-right tabular-nums transition-opacity hover:opacity-85 cursor-pointer",
+                            tint
+                          )}
+                        >
+                          {pct}%
+                        </button>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -132,8 +251,10 @@ export function OverviewView({
   onOpenSample,
   onOpenFailure,
   onSelectStage,
+  onFilterSamples,
 }: OverviewViewProps) {
   const [tab, setTab] = useState<BreakdownTab>("lang");
+  const [matrixAxis, setMatrixAxis] = useState<"opt" | "arch">("opt");
 
   if (loading && !data) {
     return (
@@ -242,8 +363,19 @@ export function OverviewView({
             <span className="font-mono text-[13px] font-medium text-foreground">
               {formatNumber(data.cached_sources)}
             </span>
-            <span className="text-muted-foreground">cached sources</span>
+            <span className="text-muted-foreground">cached</span>
           </div>
+          {data.throughput_per_min !== null && data.throughput_per_min > 0 && (
+            <>
+              <span className="hidden h-3 w-px bg-border md:inline-block" aria-hidden="true" />
+              <div className="hidden items-baseline gap-1 md:flex">
+                <span className="font-mono text-[13px] font-medium text-foreground">
+                  {data.throughput_per_min.toFixed(1)}
+                </span>
+                <span className="text-muted-foreground">/min</span>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-3">
@@ -268,16 +400,17 @@ export function OverviewView({
       </div>
 
       {/* Floating workbench islands */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-1.5 xl:grid-cols-[360px_1fr]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-1.5 xl:grid-cols-[380px_1fr]">
         {/* Left island: Distribution */}
         <section className="island flex min-h-0 flex-col overflow-hidden">
           <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
             <h2 className="text-xs font-semibold text-foreground">Distribution</h2>
             <Tabs value={tab} onValueChange={(v) => setTab(v as BreakdownTab)} className="h-full">
-              <TabsList className="gap-3">
+              <TabsList className="gap-2.5">
                 <TabsTrigger value="lang">Lang</TabsTrigger>
                 <TabsTrigger value="arch">Arch</TabsTrigger>
                 <TabsTrigger value="opt">Opt</TabsTrigger>
+                <TabsTrigger value="matrix">Matrix</TabsTrigger>
                 <TabsTrigger value="stage">
                   Fail{activeStages.length > 0 ? ` (${formatNumber(data.failed)})` : ""}
                 </TabsTrigger>
@@ -285,9 +418,30 @@ export function OverviewView({
             </Tabs>
           </div>
           <div className="code-scroll min-h-0 flex-1 overflow-y-auto">
-            {tab === "lang" && <BreakdownList rows={data.by_lang} />}
-            {tab === "arch" && <BreakdownList rows={data.by_arch} />}
-            {tab === "opt" && <BreakdownList rows={data.by_opt} />}
+            {tab === "lang" && (
+              <BreakdownList rows={data.by_lang} onSelect={(lang) => onFilterSamples({ lang })} />
+            )}
+            {tab === "arch" && (
+              <BreakdownList rows={data.by_arch} onSelect={(arch) => onFilterSamples({ arch })} />
+            )}
+            {tab === "opt" && (
+              <BreakdownList
+                rows={data.by_opt}
+                onSelect={(opt_level) => onFilterSamples({ opt_level })}
+              />
+            )}
+            {tab === "matrix" && (
+              <MatrixTable
+                cells={matrixAxis === "opt" ? data.matrix_lang_opt : data.matrix_lang_arch}
+                axis={matrixAxis}
+                onAxisChange={setMatrixAxis}
+                onPick={(lang, bucket) =>
+                  onFilterSamples(
+                    matrixAxis === "opt" ? { lang, opt_level: bucket } : { lang, arch: bucket }
+                  )
+                }
+              />
+            )}
             {tab === "stage" && <StageList stages={data.stages} onSelectStage={onSelectStage} />}
           </div>
           <div className="flex h-8 shrink-0 items-center justify-between border-t border-border px-4 font-mono text-[11px] text-subtle-foreground">

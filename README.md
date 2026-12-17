@@ -146,6 +146,8 @@ CLI flags  >  shell env vars  >  .env  >  --config TOML  >  defaults
 | `--test-ratio` | `GHIDRA_RE_TEST_RATIO` | `test_ratio` | `0.1` | Group-aware stratified test split ratio |
 | `--retry-failed` | `GHIDRA_RE_RETRY_FAILED` | `retry_failed` | `false` | Retry jobs marked `failed` in `checkpoints.sqlite3` |
 | `--no-export-parquet` / `--export-parquet` | `GHIDRA_RE_EXPORT_PARQUET` | `export_parquet` | `true` | Toggle Parquet/JSONL export at completion |
+| `--export-every` | `GHIDRA_RE_EXPORT_EVERY` | `export_every` | `0` | Auto-export Parquet/JSONL snapshot every N newly verified samples (`0` disables) |
+| `--max-repair-attempts` | `GHIDRA_RE_MAX_REPAIR_ATTEMPTS` | `max_repair_attempts` | `0` | Optional failure-guided self-repair retries when fuzzing/ASan fails (`0`–`3`) |
 | `--export-only` | — | — | `false` | Skip generation and export from existing checkpoints |
 | `--push-to-hub` | `GHIDRA_RE_PUSH_TO_HUB` | `push_to_hub` | `None` | Upload exported Parquet splits to a HF Hub dataset repo (uses `HF_TOKEN`) |
 | `--hub-private` | `GHIDRA_RE_HUB_PRIVATE` | `hub_private` | `false` | Create the HF Hub dataset repo as private |

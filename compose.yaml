@@ -11,6 +11,8 @@ x-pipeline-base: &pipeline-base
   volumes:
     - ./output:/workspace/output
     - ./configs:/workspace/configs:ro
+  tmpfs:
+    - /tmp:size=2g,nosuid,nodev
   extra_hosts:
     - "host.docker.internal:host-gateway"
   cpus: "${DOCKER_CPUS:-4}"

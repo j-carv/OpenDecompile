@@ -552,3 +552,85 @@ def test_ui_server_readonly_and_wal_mode(tmp_path: Path) -> None:
     )
     assert client.get("/api/overview").json()["running"] == 0
 
+    # Stale running cleanup (zero schema change)
+    store.record_running(
+        job_key="job_stale",
+        domain="crypto",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O2",
+        stage="compile",
+    )
+    assert store.clear_stale_running() == 1
+    assert store.get_status("job_stale") is None
+
+    # Siblings by source_group_id, pass-rate matrices, throughput, and grouped failures
+    rec_sib = _make_record(
+        source_group_id=rec.source_group_id,
+        domain="crypto",
+        source_lang="rust",
+        arch="x86_64",
+        opt_level="-O3",
+        pseudo_c="void FUN_00102000(long param_1) { return; }",
+    )
+    store.record_success("job_ok_sib", rec_sib)
+    detail_with_sibs = client.get("/api/samples/job_ok").json()
+    assert {s["job_key"] for s in detail_with_sibs["siblings"]} == {"job_ok", "job_ok_sib"}
+
+    ov_full = client.get("/api/overview").json()
+    assert ov_full["throughput_per_min"] is not None and ov_full["throughput_per_min"] > 0
+    assert len(ov_full["matrix_lang_opt"]) >= 2
+    assert len(ov_full["matrix_lang_arch"]) >= 2
+
+    store.record_failure(
+        job_key="job_bad_2",
+        domain="binary_parser",
+        source_lang="c",
+        arch="x86_64",
+        opt_level="-O3",
+        stage="fuzz",
+        message="Mismatch at case 42",
+    )
+    grouped = client.get("/api/failures/grouped").json()
+    assert grouped["total_failures"] == 3
+    assert grouped["groups"][0]["count"] == 2
+    assert grouped["groups"][0]["signature"] == "Mismatch at case <n>"
+
+
+def test_reconstructor_repair_feedback_and_new_cli_flags() -> None:
+    args = parse_args(["--export-every", "25", "--max-repair-attempts", "1"])
+    cfg = build_config_from_args(args)
+    assert cfg.export_every == 25
+    assert cfg.max_repair_attempts == 1
+
+    async def _run() -> None:
+        recon_client = _FakeLLMClient(
+            {
+                "reasoning_trace": "Fixed off-by-one boundary condition from fuzz failure.",
+                "reconstructed_code": "int32_t target_fn(const uint8_t *i, size_t n, uint8_t *o, size_t *m) { return 0; }",
+            }
+        )
+        reconstructor = CodeReconstructor(recon_client, PipelineConfig())
+        decomp = DecompilationResult(
+            decompiled_c="undefined8 FUN_00101000(void) { return 0; }",
+            disassembly="0x0000: xor eax, eax\n0x0002: ret",
+            ghidra_signature="undefined8 FUN_00101000(void)",
+            entry_address="0x101000",
+            image_base="0x100000",
+            target_offset="0x1000",
+            elapsed_seconds=0.5,
+        )
+        await reconstructor.reconstruct(
+            decomp,
+            source_lang=SourceLang.C,
+            arch=Architecture.X86_64,
+            opt_level=OptLevel.O2,
+            repair_feedback="Mismatch at case #7: expected 1, got 0",
+            previous_code="int32_t target_fn(void) { return 0; }",
+        )
+        prompt = recon_client.captured_prompts[0]
+        assert "Previous Verification Failure" in prompt
+        assert "Mismatch at case #7" in prompt
+
+    asyncio.run(_run())
+

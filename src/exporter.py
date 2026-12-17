@@ -374,6 +374,12 @@ class CheckpointStore:
                 (job_key, domain, source_lang, arch, opt_level, stage, now),
             )
 
+    def clear_stale_running(self) -> int:
+        """Delete leftover 'running' rows from an interrupted previous run."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM pipeline_runs WHERE status = 'running'")
+            return int(cur.rowcount or 0)
+
     def record_success(self, job_key: str, record: DatasetRecord) -> None:
         """Persist a verified DatasetRecord for job_key."""
         now = datetime.now(UTC).isoformat()

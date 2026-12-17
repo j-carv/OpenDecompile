@@ -11,9 +11,11 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sqlite3
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -112,11 +114,14 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
         "total": 0,
         "cached_sources": 0,
         "fuzz_pass_rate": None,
+        "throughput_per_min": None,
         "last_updated": None,
         "stages": {stage: 0 for stage in FAILURE_STAGES},
         "by_lang": [],
         "by_arch": [],
         "by_opt": [],
+        "matrix_lang_opt": [],
+        "matrix_lang_arch": [],
         "active": [],
         "recent": [],
     }
@@ -157,6 +162,16 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
         )
         base["stages"] = stages
 
+        # Rolling 5-minute completion throughput
+        cutoff = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+        tp_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM pipeline_runs "
+            "WHERE status IN ('verified', 'failed') AND updated_at >= ?",
+            (cutoff,),
+        ).fetchone()
+        recent_done = int(tp_row["cnt"]) if tp_row is not None else 0
+        base["throughput_per_min"] = round(recent_done / 5.0, 1) if recent_done > 0 else None
+
         last_row = conn.execute("SELECT MAX(updated_at) AS ts FROM pipeline_runs").fetchone()
         base["last_updated"] = last_row["ts"] if last_row is not None else None
 
@@ -183,6 +198,27 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
                     "failed": int(r["failed"] or 0),
                 }
                 for r in rows
+            ]
+
+        for col, key in (
+            ("opt_level", "matrix_lang_opt"),
+            ("arch", "matrix_lang_arch"),
+        ):
+            mrows = conn.execute(
+                f"SELECT source_lang AS lang, {col} AS bucket, "
+                "SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified, "
+                "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
+                "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
+                f"GROUP BY source_lang, {col} ORDER BY source_lang ASC, {col} ASC"
+            ).fetchall()
+            base[key] = [
+                {
+                    "lang": str(r["lang"]),
+                    "bucket": str(r["bucket"]),
+                    "verified": int(r["verified"] or 0),
+                    "failed": int(r["failed"] or 0),
+                }
+                for r in mrows
             ]
 
         if running > 0:
@@ -369,8 +405,89 @@ def query_sample_detail(output_dir: Path, job_key: str) -> dict[str, Any] | None
         if isinstance(record, dict):
             record["job_key"] = row["job_key"]
             record["updated_at"] = row["updated_at"]
+            siblings: list[dict[str, Any]] = []
+            sgid = record.get("source_group_id")
+            if isinstance(sgid, str) and sgid:
+                sib_rows = conn.execute(
+                    "SELECT job_key, arch, opt_level, "
+                    "json_extract(record_json, '$.compiler') AS compiler, "
+                    "json_extract(record_json, '$.difficulty') AS difficulty "
+                    "FROM pipeline_runs "
+                    "WHERE status = 'verified' AND record_json IS NOT NULL "
+                    "AND json_extract(record_json, '$.source_group_id') = ? "
+                    "ORDER BY arch ASC, compiler ASC, opt_level ASC",
+                    (sgid,),
+                ).fetchall()
+                siblings = [dict(r) for r in sib_rows]
+            record["siblings"] = siblings
             return record
         return None
+    finally:
+        conn.close()
+
+
+_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_NUM_RE = re.compile(r"\b\d+\b")
+
+
+def _normalize_error_signature(message: str | None) -> str:
+    first_line = (message or "No diagnostic message").strip().splitlines()[0].strip()
+    norm = _HEX_RE.sub("0x<hex>", first_line)
+    norm = _NUM_RE.sub("<n>", norm)
+    return norm[:160]
+
+
+def query_grouped_failures(
+    output_dir: Path,
+    *,
+    stage: str | None = None,
+    lang: str | None = None,
+    arch: str | None = None,
+    q: str | None = None,
+) -> dict[str, Any]:
+    """Group failed jobs by (error_stage, normalized first-line error signature)."""
+    db_path = output_dir / "checkpoints.sqlite3"
+    empty: dict[str, Any] = {"db_exists": False, "total_failures": 0, "groups": []}
+    conn = _open_readonly(db_path)
+    if conn is None:
+        return empty
+    try:
+        if not _has_table(conn, "pipeline_runs"):
+            return empty
+        where, params = _build_filters(
+            status="failed",
+            stage=stage,
+            lang=lang,
+            arch=arch,
+            q=q,
+        )
+        rows = conn.execute(
+            "SELECT job_key, error_stage, error_message, updated_at "
+            f"FROM pipeline_runs WHERE {where} ORDER BY updated_at DESC",
+            params,
+        ).fetchall()
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            st = str(r["error_stage"] or "unknown")
+            sig = _normalize_error_signature(r["error_message"])
+            key = (st, sig)
+            entry = buckets.get(key)
+            if entry is None:
+                buckets[key] = {
+                    "stage": st,
+                    "signature": sig,
+                    "count": 1,
+                    "sample_job_key": str(r["job_key"]),
+                    "last_seen": str(r["updated_at"]),
+                }
+            else:
+                entry["count"] += 1
+        groups = sorted(buckets.values(), key=lambda g: (-int(g["count"]), g["stage"], g["signature"]))
+        return {
+            "db_exists": True,
+            "total_failures": len(rows),
+            "groups": groups[:100],
+        }
     finally:
         conn.close()
 
@@ -519,6 +636,21 @@ def create_app(
             q=q,
             limit=limit,
             offset=offset,
+        )
+
+    @app.get("/api/failures/grouped")
+    def failures_grouped(
+        stage: str | None = None,
+        lang: str | None = None,
+        arch: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        return query_grouped_failures(
+            resolved_output,
+            stage=stage,
+            lang=lang,
+            arch=arch,
+            q=q,
         )
 
     @app.get("/api/events")

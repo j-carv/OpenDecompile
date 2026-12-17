@@ -9,11 +9,12 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
+import { CommandPalette } from "@/components/CommandPalette";
 import { Button } from "@/components/ui/button";
 import { api, type OverviewData } from "@/lib/api";
 import { cn, formatNumber } from "@/lib/utils";
 import { FailuresView } from "@/views/FailuresView";
-import { OverviewView } from "@/views/OverviewView";
+import { OverviewView, type SampleFilterPatch } from "@/views/OverviewView";
 import { SamplesView } from "@/views/SamplesView";
 
 type Route = "overview" | "samples" | "failures";
@@ -22,6 +23,8 @@ type StreamState = "connecting" | "live" | "paused" | "disconnected";
 export function App() {
   const [route, setRoute] = useState<Route>("overview");
   const [railExpanded, setRailExpanded] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pendingSampleFilter, setPendingSampleFilter] = useState<SampleFilterPatch | null>(null);
 
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
@@ -151,10 +154,27 @@ export function App() {
     setRoute("failures");
   }
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   function selectStage(stage: string) {
     setFailureStage(stage);
     setSelectedFailure(null);
     setRoute("failures");
+  }
+
+  function filterSamples(filter: SampleFilterPatch) {
+    setPendingSampleFilter(filter);
+    setSelectedSample(null);
+    setRoute("samples");
   }
 
   const statusLabel =
@@ -208,6 +228,14 @@ export function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="hidden items-center gap-1 rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground sm:inline-flex cursor-pointer"
+            title="Quick jump (Cmd/Ctrl+K)"
+          >
+            ⌘K
+          </button>
           {overview?.free_disk_gb !== null && overview?.free_disk_gb !== undefined && (
             <span className="hidden items-center gap-1 tabular-nums text-subtle-foreground sm:inline-flex">
               <HardDrive className="size-3" strokeWidth={1.75} />
@@ -350,12 +378,15 @@ export function App() {
                 onOpenSample={openSample}
                 onOpenFailure={openFailure}
                 onSelectStage={selectStage}
+                onFilterSamples={filterSamples}
               />
             )}
             {route === "samples" && (
               <SamplesView
                 selectedJobKey={selectedSample}
                 onSelectJobKey={setSelectedSample}
+                initialFilter={pendingSampleFilter}
+                onConsumeInitialFilter={() => setPendingSampleFilter(null)}
                 refreshTick={refreshTick}
               />
             )}
@@ -371,6 +402,13 @@ export function App() {
           </div>
         </main>
       </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={setRoute}
+        onJumpSample={openSample}
+      />
     </div>
   );
 }

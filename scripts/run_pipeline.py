@@ -303,42 +303,57 @@ async def execute_job(
                 metrics.failed_trivial += 1
             return
 
-        # Stage 4: Semantic Reconstruction & Reasoning Trace (bounded by llm_semaphore)
-        _mark_stage("reconstruct")
-        try:
-            async with llm_semaphore:
-                reconstructed = await reconstructor.reconstruct(
-                    decomp,
-                    source_lang=job.source_lang,
-                    arch=job.arch,
-                    opt_level=job.opt_level,
+        # Stage 4 & 5: Semantic Reconstruction + Differential Fuzzing (with optional self-repair)
+        repair_feedback: str | None = None
+        previous_code: str | None = None
+        reconstructed = None
+        fuzz_result = None
+        total_attempts = 1 + config.max_repair_attempts
+
+        for attempt in range(total_attempts):
+            _mark_stage("reconstruct")
+            try:
+                async with llm_semaphore:
+                    reconstructed = await reconstructor.reconstruct(
+                        decomp,
+                        source_lang=job.source_lang,
+                        arch=job.arch,
+                        opt_level=job.opt_level,
+                        repair_feedback=repair_feedback,
+                        previous_code=previous_code,
+                    )
+            except (LLMClientError, ValueError, RuntimeError) as exc:
+                store.record_failure(
+                    job_key=job.job_key,
+                    domain=job.domain.value,
+                    source_lang=job.source_lang.value,
+                    arch=job.arch.value,
+                    opt_level=job.opt_level.value,
+                    stage="reconstruct",
+                    message=str(exc),
                 )
-        except (LLMClientError, ValueError, RuntimeError) as exc:
-            store.record_failure(
-                job_key=job.job_key,
-                domain=job.domain.value,
-                source_lang=job.source_lang.value,
-                arch=job.arch.value,
-                opt_level=job.opt_level.value,
-                stage="reconstruct",
-                message=str(exc),
-            )
-            async with lock:
-                metrics.failed_reconstruct += 1
-            return
+                async with lock:
+                    metrics.failed_reconstruct += 1
+                return
 
-        # Stage 5: Differential Fuzzing Oracle (bounded by cpu_semaphore)
-        async with cpu_semaphore:
-            _mark_stage("fuzz")
-            fuzz_result = await asyncio.to_thread(
-                fuzzer_oracle.verify,
-                artifact.unstripped_so,
-                reconstructed.reconstructed_code,
-                original_arch=job.arch,
-                reconstructed_lang=job.source_lang,
-            )
+            async with cpu_semaphore:
+                _mark_stage("fuzz")
+                fuzz_result = await asyncio.to_thread(
+                    fuzzer_oracle.verify,
+                    artifact.unstripped_so,
+                    reconstructed.reconstructed_code,
+                    original_arch=job.arch,
+                    reconstructed_lang=job.source_lang,
+                )
 
-        if not fuzz_result.passed or not fuzz_result.asan_ubsan_clean:
+            if fuzz_result.passed and fuzz_result.asan_ubsan_clean:
+                break
+
+            if attempt + 1 < total_attempts:
+                repair_feedback = fuzz_result.failure_reason or "Differential fuzzing failed"
+                previous_code = reconstructed.reconstructed_code
+                continue
+
             stage = "asan" if not fuzz_result.asan_ubsan_clean else "fuzz"
             store.record_failure(
                 job_key=job.job_key,
@@ -355,6 +370,8 @@ async def execute_job(
                 else:
                     metrics.failed_fuzz += 1
             return
+
+        assert reconstructed is not None and fuzz_result is not None
 
         record = DatasetRecord(
             id=compute_sample_id(
@@ -410,6 +427,8 @@ def build_config_from_args(args: argparse.Namespace) -> PipelineConfig:
         "test_ratio": args.test_ratio,
         "retry_failed": args.retry_failed,
         "export_parquet": args.export_parquet,
+        "export_every": args.export_every,
+        "max_repair_attempts": args.max_repair_attempts,
         "push_to_hub": args.push_to_hub,
         "hub_private": args.hub_private,
     }
@@ -518,6 +537,12 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         )
         return
 
+    stale_cleared = store.clear_stale_running()
+    if stale_cleared:
+        console.print(
+            f"[yellow]Cleared {stale_cleared} stale in-flight row(s) from a previous run.[/yellow]"
+        )
+
     ghidra_runner = GhidraRunner(config)
     fuzzer_oracle = FuzzerOracle(config)
     llm_workers = config.resolved_llm_workers
@@ -526,8 +551,10 @@ async def run_pipeline(args: argparse.Namespace) -> None:
     llm_semaphore = asyncio.Semaphore(llm_workers)
     cpu_semaphore = asyncio.Semaphore(cpu_workers)
     metrics_lock = asyncio.Lock()
+    export_lock = asyncio.Lock()
     source_locks: dict[str, asyncio.Lock] = {}
     stop_event = asyncio.Event()
+    last_exported_verified = 0
 
     progress = Progress(
         SpinnerColumn(),
@@ -536,6 +563,28 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         TaskProgressColumn(),
     )
     task_id = progress.add_task("Processing samples", total=len(pending_jobs))
+
+    async def _maybe_auto_export() -> None:
+        nonlocal last_exported_verified
+        if config.export_every <= 0 or not config.export_parquet:
+            return
+        async with export_lock:
+            async with metrics_lock:
+                verified_now = metrics.verified
+            if verified_now - last_exported_verified < config.export_every:
+                return
+            last_exported_verified = verified_now
+            records = await asyncio.to_thread(store.load_verified_records)
+            if records:
+                await asyncio.to_thread(
+                    export_records_to_jsonl, records, output_dir / "verified_samples.jsonl"
+                )
+                await asyncio.to_thread(
+                    export_dataset_to_parquet,
+                    records,
+                    output_dir,
+                    test_ratio=config.test_ratio,
+                )
 
     async with AsyncLLMClient(config) as llm_client:
         generator = SourceGenerator(llm_client, config)
@@ -568,6 +617,7 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                     llm_semaphore=llm_semaphore,
                     cpu_semaphore=cpu_semaphore,
                 )
+                await _maybe_auto_export()
                 progress.advance(task_id)
                 live.update(_render_dashboard(metrics, progress))
 
@@ -766,6 +816,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=None,
         help="Force Parquet export at completion (overrides config/env).",
+    )
+    parser.add_argument(
+        "--export-every",
+        type=int,
+        default=None,
+        help="Auto-export Parquet/JSONL snapshot every N newly verified samples (default: 0, off).",
+    )
+    parser.add_argument(
+        "--max-repair-attempts",
+        type=int,
+        default=None,
+        help="Failure-guided self-repair retries when reconstruction fails fuzzing/ASan (0-3).",
     )
     parser.add_argument("--push-to-hub", type=str, default=None, help="Optional HF Hub repo_id.")
     parser.add_argument(

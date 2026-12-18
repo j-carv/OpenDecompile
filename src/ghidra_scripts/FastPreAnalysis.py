@@ -11,6 +11,9 @@ DISABLED_ANALYZERS = [
     "Embedded Media",
     "ASCII Strings",
     "Aggressive Instruction Finder",
+    "WindowsResourceReference",
+    "Windows x86 PE RTTI Analyzer",
+    "Function ID",
 ]
 
 

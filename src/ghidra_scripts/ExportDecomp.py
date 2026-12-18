@@ -249,7 +249,11 @@ def main():
             "Failed to locate or create function at address {}".format(target_addr)
         )
 
-    functions = collect_functions(program, root_func, max_depth, task_monitor)
+    max_funcs = 4 if max_depth <= 1 else 12
+    decomp_timeout = 30 if max_depth <= 1 else 60
+    functions = collect_functions(
+        program, root_func, max_depth, task_monitor, max_functions=max_funcs
+    )
 
     decomp = DecompInterface()
     options = DecompileOptions()
@@ -268,7 +272,9 @@ def main():
         root_signature = ""
 
         for idx, func in enumerate(functions):
-            c_code, signature = decompile_function(decomp, func, task_monitor)
+            c_code, signature = decompile_function(
+                decomp, func, task_monitor, timeout_sec=decomp_timeout
+            )
             disasm_text = extract_disassembly(program, func)
 
             if idx == 0:

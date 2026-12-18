@@ -72,7 +72,7 @@ export function CodeBlock({
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col overflow-hidden", className)}>
       {label && (
-        <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-surface/60 px-3">
+        <div className="flex h-9 shrink-0 items-center justify-between border-b border-border bg-surface/60 px-3.5">
           <span className="text-xs font-medium text-muted-foreground">{label}</span>
           <div className="flex items-center gap-1">
             <Button
@@ -117,7 +117,7 @@ export function CodeBlock({
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="code-scroll flex min-h-0 flex-1 overflow-auto bg-canvas/55 font-mono text-[12px] leading-[1.6] text-foreground"
+        className="code-scroll flex min-h-0 flex-1 overflow-auto bg-canvas/55 font-mono text-[13px] leading-[1.65] text-foreground"
       >
         {showLineNumbers && !wrap && (
           <div

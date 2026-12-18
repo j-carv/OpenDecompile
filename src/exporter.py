@@ -319,6 +319,8 @@ class CheckpointStore:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_pipeline_status ON pipeline_runs(status);
+                CREATE INDEX IF NOT EXISTS idx_pipeline_status_updated
+                    ON pipeline_runs(status, updated_at DESC);
                 CREATE TABLE IF NOT EXISTS source_cache (
                     source_group_id TEXT PRIMARY KEY,
                     domain TEXT NOT NULL,

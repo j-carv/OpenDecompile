@@ -11,7 +11,7 @@ export const NativeSelect = React.forwardRef<HTMLSelectElement, NativeSelectProp
     <div className={cn("relative inline-flex items-center", className)}>
       <select
         ref={ref}
-        className="h-8 w-full appearance-none rounded-lg border border-input bg-surface pl-2.5 pr-7 text-[13px] text-foreground transition-colors duration-150 hover:border-border-strong disabled:opacity-50 cursor-pointer"
+        className="h-9 w-full appearance-none rounded-lg border border-input bg-surface pl-3 pr-8 text-sm text-foreground transition-colors duration-150 hover:border-border-strong disabled:opacity-50 cursor-pointer"
         {...props}
       >
         {placeholder !== undefined && <option value="">{placeholder}</option>}

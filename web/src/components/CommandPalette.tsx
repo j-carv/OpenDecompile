@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, AlertTriangle, CornerDownLeft, FileCode2, Search } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CornerDownLeft,
+  Cpu,
+  FileCode2,
+  Search,
+  SlidersHorizontal,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  onNavigate: (route: "overview" | "samples" | "failures") => void;
+  onNavigate: (route: "overview" | "samples" | "failures" | "batches" | "playground") => void;
   onJumpSample: (jobKey: string) => void;
 }
 
@@ -13,6 +21,8 @@ const NAV_COMMANDS = [
   { id: "overview" as const, label: "Go to Overview", icon: Activity },
   { id: "samples" as const, label: "Go to Samples", icon: FileCode2 },
   { id: "failures" as const, label: "Go to Failures", icon: AlertTriangle },
+  { id: "batches" as const, label: "Go to Batches & Config", icon: SlidersHorizontal },
+  { id: "playground" as const, label: "Go to Playground", icon: Cpu },
 ];
 
 export function CommandPalette({

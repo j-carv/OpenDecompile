@@ -10,12 +10,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
+import heapq
+import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
+import time
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,9 +33,10 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 DEFAULT_OUTPUT_DIR = Path(os.environ.get("GHIDRA_RE_OUTPUT_DIR", "output"))
 DEFAULT_WEB_DIST = Path(
@@ -46,6 +56,168 @@ FAILURE_STAGES = (
     "asan",
 )
 
+SUPPORTED_LANGS = ("c", "cpp", "rust", "zig")
+SUPPORTED_ARCHS = ("x86_64", "aarch64")
+SUPPORTED_OPT_LEVELS = ("-O0", "-O1", "-Os", "-O2", "-O3")
+SUPPORTED_DOMAINS = (
+    "binary_parser",
+    "data_structures",
+    "crypto",
+    "math_dsp",
+    "state_machine",
+    "compression",
+    "graph_algorithms",
+    "network_protocols",
+    "file_formats",
+    "emulators_vms",
+    "os_internals",
+    "obfuscated_control_flow",
+)
+SUPPORTED_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+SUPPORTED_DECOMPILERS = ("ghidra", "radare2", "angr")
+SUPPORTED_ABI_KINDS = ("multi_fn_callgraph", "buffer", "io_vtable")
+
+PROVIDER_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "opencode_cli",
+        "label": "OpenCode CLI",
+        "description": "Headless opencode run (free-tier opencode/* and OpenCode Go models).",
+        "default_model": "opencode/qwen3-coder",
+        "models": [
+            "opencode/qwen3-coder",
+            "opencode/gpt-5-nano",
+            "opencode/grok-code",
+            "opencode-go/qwen3-coder",
+            "opencode-go/claude-sonnet-4",
+            "opencode-go/gpt-5",
+        ],
+    },
+    {
+        "id": "opencode_zen",
+        "label": "OpenCode Zen API",
+        "description": "OpenAI-compatible endpoint at opencode.ai/zen/v1 (OPENCODE_API_KEY).",
+        "default_model": "qwen3-coder",
+        "models": [
+            "qwen3-coder",
+            "gpt-5-nano",
+            "claude-sonnet-4",
+            "deepseek-r1",
+        ],
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "description": "Unified API across frontier & open-weight models (OPENROUTER_API_KEY).",
+        "default_model": "qwen/qwen3-coder",
+        "models": [
+            "qwen/qwen3-coder",
+            "deepseek/deepseek-r1",
+            "deepseek/deepseek-chat-v3-0324",
+            "openai/gpt-4.1-mini",
+            "anthropic/claude-sonnet-4",
+            "google/gemini-2.5-flash",
+            "google/gemini-2.5-pro",
+        ],
+    },
+    {
+        "id": "codex_cli",
+        "label": "Codex CLI",
+        "description": "Headless codex exec using an authenticated ChatGPT/Codex session.",
+        "default_model": "gpt-6-luna",
+        "models": [
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.3-astra",
+            "o4-mini",
+        ],
+    },
+    {
+        "id": "openai_api",
+        "label": "OpenAI-Compatible / Ollama",
+        "description": "Any OpenAI-compatible HTTP endpoint (including local Ollama).",
+        "default_model": "qwen2.5-coder:14b",
+        "models": [
+            "qwen2.5-coder:14b",
+            "qwen2.5-coder:32b",
+            "qwen2.5-coder:7b",
+            "deepseek-r1:14b",
+            "gpt-4.1-mini",
+            "gpt-4.1",
+        ],
+    },
+]
+
+_VALID_BACKENDS = {p["id"] for p in PROVIDER_CATALOG}
+
+
+class _SnapshotCache:
+    """Thread-safe, stat-keyed in-memory cache to avoid repeated SQLite scans over 9p/OneDrive."""
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._stat_keys: dict[str, str] = {}
+        self._entries: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def get(self, db_key: str, stat_key: str, entry_key: tuple[Any, ...]) -> tuple[bool, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if self._stat_keys.get(db_key) != stat_key:
+                self._evict_db_locked(db_key)
+                self._stat_keys[db_key] = stat_key
+                return False, None
+            item = self._entries.get(entry_key)
+            if item is None:
+                return False, None
+            expires_at, value = item
+            if expires_at > 0 and now >= expires_at:
+                self._entries.pop(entry_key, None)
+                return False, None
+            return True, value
+
+    def set(
+        self,
+        db_key: str,
+        stat_key: str,
+        entry_key: tuple[Any, ...],
+        value: Any,
+        *,
+        ttl_seconds: float = 0.0,
+    ) -> None:
+        expires_at = time.monotonic() + ttl_seconds if ttl_seconds > 0 else 0.0
+        with self._lock:
+            if self._stat_keys.get(db_key) != stat_key:
+                self._evict_db_locked(db_key)
+                self._stat_keys[db_key] = stat_key
+            if len(self._entries) >= self._max_entries and entry_key not in self._entries:
+                oldest = next(iter(self._entries))
+                self._entries.pop(oldest, None)
+            self._entries[entry_key] = (expires_at, value)
+
+    def _evict_db_locked(self, db_key: str) -> None:
+        stale = [k for k in self._entries if k and k[0] == db_key]
+        for k in stale:
+            self._entries.pop(k, None)
+
+
+_CACHE = _SnapshotCache()
+
+
+def _db_stat_key(db_path: Path) -> str:
+    """Cheap filesystem stat signature covering DB + WAL + SHM (no SQLite scan)."""
+    parts: list[str] = []
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(f"{db_path}{suffix}")
+        try:
+            st = candidate.stat()
+        except OSError:
+            if suffix == "":
+                return "missing"
+            parts.append("-")
+        else:
+            parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+    return "|".join(parts)
+
 
 def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
     """Open SQLite in strict read-only mode, returning None if the DB does not exist yet."""
@@ -57,6 +229,10 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection | None:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 3000")
     conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -65536")
+    with contextlib.suppress(sqlite3.Error):
+        conn.execute("PRAGMA mmap_size = 268435456")
     return conn
 
 
@@ -85,28 +261,52 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
 
 def _get_fingerprint(db_path: Path) -> str:
     """Cheap snapshot fingerprint used by SSE to detect pipeline writes."""
-    conn = _open_readonly(db_path)
-    if conn is None:
-        return "missing"
-    try:
-        if not _has_table(conn, "pipeline_runs"):
-            return "empty"
-        row = conn.execute(
-            "SELECT COUNT(*) AS cnt, "
-            "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_cnt, "
-            "COALESCE(MAX(updated_at), '') AS last_ts "
-            "FROM pipeline_runs"
-        ).fetchone()
-        return f"{row['cnt']}:{row['running_cnt'] or 0}:{row['last_ts']}"
-    except sqlite3.Error:
-        return "busy"
-    finally:
-        conn.close()
+    return _db_stat_key(db_path)
+
+
+def _format_breakdown(
+    verified_counts: Counter[str], failed_counts: Counter[str]
+) -> list[dict[str, Any]]:
+    keys = set(verified_counts) | set(failed_counts)
+    rows = [
+        {
+            "name": k,
+            "verified": int(verified_counts.get(k, 0)),
+            "failed": int(failed_counts.get(k, 0)),
+        }
+        for k in keys
+    ]
+    rows.sort(key=lambda r: (-(r["verified"] + r["failed"]), r["name"]))
+    return rows
+
+
+def _format_matrix(
+    verified_counts: Counter[tuple[str, str]], failed_counts: Counter[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    keys = sorted(set(verified_counts) | set(failed_counts))
+    return [
+        {
+            "lang": lang,
+            "bucket": bucket,
+            "verified": int(verified_counts.get((lang, bucket), 0)),
+            "failed": int(failed_counts.get((lang, bucket), 0)),
+        }
+        for lang, bucket in keys
+    ]
 
 
 def query_overview(output_dir: Path) -> dict[str, Any]:
-    """Build aggregate pipeline overview metrics from checkpoints.sqlite3."""
+    """Build aggregate pipeline overview metrics from checkpoints.sqlite3 in a single scan."""
     db_path = output_dir / "checkpoints.sqlite3"
+    db_key = str(db_path.resolve())
+    stat_key = _db_stat_key(db_path)
+    cache_key = (db_key, "overview")
+
+    if stat_key != "missing":
+        hit, cached = _CACHE.get(db_key, stat_key, cache_key)
+        if hit and isinstance(cached, dict):
+            return {**cached, "free_disk_gb": _free_disk_gb(output_dir)}
+
     base: dict[str, Any] = {
         "db_exists": False,
         "output_dir": str(output_dir),
@@ -137,23 +337,108 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
             return base
 
         base["db_exists"] = True
+        has_stage = _has_column(conn, "pipeline_runs", "current_stage")
+        stage_expr = "current_stage" if has_stage else "NULL AS current_stage"
+
         stages: dict[str, int] = {stage: 0 for stage in FAILURE_STAGES}
         running = 0
         verified = 0
         failed = 0
-        for row in conn.execute(
-            "SELECT status, error_stage, COUNT(*) AS cnt "
-            "FROM pipeline_runs GROUP BY status, error_stage"
-        ):
-            cnt = int(row["cnt"])
-            if row["status"] == "running":
-                running += cnt
-            elif row["status"] == "verified":
-                verified += cnt
-            elif row["status"] == "failed":
-                failed += cnt
-                stage = str(row["error_stage"] or "other")
-                stages[stage] = stages.get(stage, 0) + cnt
+        recent_done = 0
+        last_updated: str | None = None
+        cutoff = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+
+        lang_v: Counter[str] = Counter()
+        lang_f: Counter[str] = Counter()
+        arch_v: Counter[str] = Counter()
+        arch_f: Counter[str] = Counter()
+        opt_v: Counter[str] = Counter()
+        opt_f: Counter[str] = Counter()
+        mat_opt_v: Counter[tuple[str, str]] = Counter()
+        mat_opt_f: Counter[tuple[str, str]] = Counter()
+        mat_arch_v: Counter[tuple[str, str]] = Counter()
+        mat_arch_f: Counter[tuple[str, str]] = Counter()
+
+        # Min-heaps of (updated_at, job_key, row_dict) to keep memory O(1) at any DB size
+        active_heap: list[tuple[str, str, dict[str, Any]]] = []
+        recent_heap: list[tuple[str, str, dict[str, Any]]] = []
+
+        cursor = conn.execute(
+            f"SELECT job_key, domain, source_lang, arch, opt_level, status, "
+            f"{stage_expr}, error_stage, updated_at FROM pipeline_runs"
+        )
+        for row in cursor:
+            job_key = str(row["job_key"])
+            domain = str(row["domain"])
+            lang = str(row["source_lang"])
+            arch = str(row["arch"])
+            opt = str(row["opt_level"])
+            status = str(row["status"])
+            err_stage = row["error_stage"]
+            updated_at = str(row["updated_at"] or "")
+
+            if updated_at and (last_updated is None or updated_at > last_updated):
+                last_updated = updated_at
+
+            if status == "running":
+                running += 1
+                item = (
+                    updated_at,
+                    job_key,
+                    {
+                        "job_key": job_key,
+                        "domain": domain,
+                        "source_lang": lang,
+                        "arch": arch,
+                        "opt_level": opt,
+                        "current_stage": row["current_stage"],
+                        "updated_at": updated_at,
+                    },
+                )
+                if len(active_heap) < 24:
+                    heapq.heappush(active_heap, item)
+                elif item[:2] > active_heap[0][:2]:
+                    heapq.heapreplace(active_heap, item)
+            elif status == "verified":
+                verified += 1
+                lang_v[lang] += 1
+                arch_v[arch] += 1
+                opt_v[opt] += 1
+                mat_opt_v[(lang, opt)] += 1
+                mat_arch_v[(lang, arch)] += 1
+            elif status == "failed":
+                failed += 1
+                st_name = str(err_stage or "other")
+                stages[st_name] = stages.get(st_name, 0) + 1
+                lang_f[lang] += 1
+                arch_f[arch] += 1
+                opt_f[opt] += 1
+                mat_opt_f[(lang, opt)] += 1
+                mat_arch_f[(lang, arch)] += 1
+            else:
+                continue
+
+            if status in ("verified", "failed"):
+                if updated_at >= cutoff:
+                    recent_done += 1
+                r_item = (
+                    updated_at,
+                    job_key,
+                    {
+                        "job_key": job_key,
+                        "domain": domain,
+                        "source_lang": lang,
+                        "arch": arch,
+                        "opt_level": opt,
+                        "status": status,
+                        "error_stage": err_stage,
+                        "updated_at": updated_at,
+                    },
+                )
+                if len(recent_heap) < 12:
+                    heapq.heappush(recent_heap, r_item)
+                elif r_item[:2] > recent_heap[0][:2]:
+                    heapq.heapreplace(recent_heap, r_item)
 
         attempted_fuzz = verified + stages.get("fuzz", 0) + stages.get("asan", 0)
         base["running"] = running
@@ -164,83 +449,27 @@ def query_overview(output_dir: Path) -> dict[str, Any]:
             round(100.0 * verified / attempted_fuzz, 1) if attempted_fuzz > 0 else None
         )
         base["stages"] = stages
-
-        # Rolling 5-minute completion throughput
-        cutoff = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
-        tp_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM pipeline_runs "
-            "WHERE status IN ('verified', 'failed') AND updated_at >= ?",
-            (cutoff,),
-        ).fetchone()
-        recent_done = int(tp_row["cnt"]) if tp_row is not None else 0
         base["throughput_per_min"] = round(recent_done / 5.0, 1) if recent_done > 0 else None
-
-        last_row = conn.execute("SELECT MAX(updated_at) AS ts FROM pipeline_runs").fetchone()
-        base["last_updated"] = last_row["ts"] if last_row is not None else None
+        base["last_updated"] = last_updated
 
         if _has_table(conn, "source_cache"):
             sc = conn.execute("SELECT COUNT(*) AS cnt FROM source_cache").fetchone()
             base["cached_sources"] = int(sc["cnt"]) if sc is not None else 0
 
-        for col, key in (
-            ("source_lang", "by_lang"),
-            ("arch", "by_arch"),
-            ("opt_level", "by_opt"),
-        ):
-            rows = conn.execute(
-                f"SELECT {col} AS name, "
-                "SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified, "
-                "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
-                "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
-                f"GROUP BY {col} ORDER BY (verified + failed) DESC, {col} ASC"
-            ).fetchall()
-            base[key] = [
-                {
-                    "name": str(r["name"]),
-                    "verified": int(r["verified"] or 0),
-                    "failed": int(r["failed"] or 0),
-                }
-                for r in rows
-            ]
+        base["by_lang"] = _format_breakdown(lang_v, lang_f)
+        base["by_arch"] = _format_breakdown(arch_v, arch_f)
+        base["by_opt"] = _format_breakdown(opt_v, opt_f)
+        base["matrix_lang_opt"] = _format_matrix(mat_opt_v, mat_opt_f)
+        base["matrix_lang_arch"] = _format_matrix(mat_arch_v, mat_arch_f)
+        base["active"] = [
+            entry[2] for entry in sorted(active_heap, key=lambda x: x[:2], reverse=True)
+        ]
+        base["recent"] = [
+            entry[2] for entry in sorted(recent_heap, key=lambda x: x[:2], reverse=True)
+        ]
 
-        for col, key in (
-            ("opt_level", "matrix_lang_opt"),
-            ("arch", "matrix_lang_arch"),
-        ):
-            mrows = conn.execute(
-                f"SELECT source_lang AS lang, {col} AS bucket, "
-                "SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified, "
-                "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
-                "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
-                f"GROUP BY source_lang, {col} ORDER BY source_lang ASC, {col} ASC"
-            ).fetchall()
-            base[key] = [
-                {
-                    "lang": str(r["lang"]),
-                    "bucket": str(r["bucket"]),
-                    "verified": int(r["verified"] or 0),
-                    "failed": int(r["failed"] or 0),
-                }
-                for r in mrows
-            ]
-
-        if running > 0:
-            has_stage = _has_column(conn, "pipeline_runs", "current_stage")
-            stage_expr = "current_stage" if has_stage else "NULL AS current_stage"
-            active_rows = conn.execute(
-                f"SELECT job_key, domain, source_lang, arch, opt_level, {stage_expr}, updated_at "
-                "FROM pipeline_runs WHERE status = 'running' "
-                "ORDER BY updated_at DESC LIMIT 24"
-            ).fetchall()
-            base["active"] = [dict(r) for r in active_rows]
-
-        recent_rows = conn.execute(
-            "SELECT job_key, domain, source_lang, arch, opt_level, status, "
-            "error_stage, updated_at "
-            "FROM pipeline_runs WHERE status IN ('verified', 'failed') "
-            "ORDER BY updated_at DESC LIMIT 12"
-        ).fetchall()
-        base["recent"] = [dict(r) for r in recent_rows]
+        # Also seed the facets cache for both statuses while we already scanned the DB
+        _CACHE.set(db_key, stat_key, cache_key, base, ttl_seconds=15.0)
         return base
     finally:
         conn.close()
@@ -284,18 +513,33 @@ def _build_filters(
     return " AND ".join(clauses), params
 
 
-def _extract_facets(conn: sqlite3.Connection, status: str) -> dict[str, list[str]]:
-    facets: dict[str, list[str]] = {}
+def _extract_facets(
+    conn: sqlite3.Connection,
+    status: str,
+    *,
+    db_key: str,
+    stat_key: str,
+) -> dict[str, list[str]]:
+    cache_key = (db_key, "facets", status)
+    hit, cached = _CACHE.get(db_key, stat_key, cache_key)
+    if hit and isinstance(cached, dict):
+        return cached
+
     cols = ["source_lang", "arch", "opt_level", "domain"]
     if status == "failed":
         cols.append("error_stage")
-    for col in cols:
-        rows = conn.execute(
-            f"SELECT DISTINCT {col} AS v FROM pipeline_runs "
-            f"WHERE status = ? AND {col} IS NOT NULL ORDER BY {col} ASC",
-            (status,),
-        ).fetchall()
-        facets[col] = [str(r["v"]) for r in rows]
+    sets: dict[str, set[str]] = {col: set() for col in cols}
+    col_sql = ", ".join(cols)
+    for r in conn.execute(
+        f"SELECT {col_sql} FROM pipeline_runs WHERE status = ?",
+        (status,),
+    ):
+        for col in cols:
+            val = r[col]
+            if val is not None:
+                sets[col].add(str(val))
+    facets = {col: sorted(vals) for col, vals in sets.items()}
+    _CACHE.set(db_key, stat_key, cache_key, facets)
     return facets
 
 
@@ -309,17 +553,32 @@ def query_samples(
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    include_facets: bool = True,
 ) -> dict[str, Any]:
     """Return paginated verified samples with lightweight metadata."""
     db_path = output_dir / "checkpoints.sqlite3"
+    db_key = str(db_path.resolve())
+    stat_key = _db_stat_key(db_path)
+    empty_facets = {"source_lang": [], "arch": [], "opt_level": [], "domain": []}
     empty: dict[str, Any] = {
         "db_exists": False,
         "total": 0,
         "limit": limit,
         "offset": offset,
         "items": [],
-        "facets": {"source_lang": [], "arch": [], "opt_level": [], "domain": []},
+        "facets": empty_facets,
     }
+    if stat_key == "missing":
+        return empty
+
+    page_key = (db_key, "samples", lang, arch, opt_level, domain, q, limit, offset)
+    hit, cached_page = _CACHE.get(db_key, stat_key, page_key)
+    if hit and isinstance(cached_page, dict):
+        if include_facets and not any(cached_page["facets"].values()):
+            pass
+        else:
+            return cached_page
+
     conn = _open_readonly(db_path)
     if conn is None:
         return empty
@@ -334,63 +593,117 @@ def query_samples(
             domain=domain,
             q=q,
         )
-        total = int(
-            conn.execute(f"SELECT COUNT(*) FROM pipeline_runs WHERE {where}", params).fetchone()[0]
-        )
+        total_key = (db_key, "samples_total", lang, arch, opt_level, domain, q)
+        t_hit, cached_total = _CACHE.get(db_key, stat_key, total_key)
+        if t_hit and isinstance(cached_total, int):
+            total = cached_total
+        else:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM pipeline_runs WHERE {where}", params
+                ).fetchone()[0]
+            )
+            _CACHE.set(db_key, stat_key, total_key, total)
+
         rows = conn.execute(
-            "SELECT job_key, domain, source_lang, arch, opt_level, updated_at, record_json "
+            "SELECT job_key, domain, source_lang, arch, opt_level, updated_at, "
+            "json_extract(record_json, '$.compiler') AS compiler, "
+            "json_extract(record_json, '$.difficulty') AS difficulty, "
+            "json_extract(record_json, '$.disasm_instructions') AS disasm_instructions, "
+            "json_extract(record_json, '$.branch_count') AS branch_count, "
+            "json_extract(record_json, '$.fuzz_tests_passed') AS fuzz_tests_passed, "
+            "json_extract(record_json, '$.asan_ubsan_clean') AS asan_ubsan_clean, "
+            "json_extract(record_json, '$.num_functions') AS num_functions "
             f"FROM pipeline_runs WHERE {where} "
             "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            meta: dict[str, Any] = {
+        items = [
+            {
                 "job_key": r["job_key"],
                 "domain": r["domain"],
                 "source_lang": r["source_lang"],
                 "arch": r["arch"],
                 "opt_level": r["opt_level"],
                 "updated_at": r["updated_at"],
-                "compiler": None,
-                "difficulty": None,
-                "disasm_instructions": None,
-                "branch_count": None,
-                "fuzz_tests_passed": None,
-                "asan_ubsan_clean": None,
-                "num_functions": None,
+                "compiler": r["compiler"],
+                "difficulty": r["difficulty"],
+                "disasm_instructions": r["disasm_instructions"],
+                "branch_count": r["branch_count"],
+                "fuzz_tests_passed": r["fuzz_tests_passed"],
+                "asan_ubsan_clean": (
+                    bool(r["asan_ubsan_clean"]) if r["asan_ubsan_clean"] is not None else None
+                ),
+                "num_functions": r["num_functions"],
             }
-            if r["record_json"]:
-                try:
-                    rec = json.loads(r["record_json"])
-                    for field in (
-                        "compiler",
-                        "difficulty",
-                        "disasm_instructions",
-                        "branch_count",
-                        "fuzz_tests_passed",
-                        "asan_ubsan_clean",
-                        "num_functions",
-                    ):
-                        meta[field] = rec.get(field)
-                except json.JSONDecodeError:
-                    pass
-            items.append(meta)
-        return {
+            for r in rows
+        ]
+        if include_facets:
+            facets = _extract_facets(conn, "verified", db_key=db_key, stat_key=stat_key)
+        else:
+            f_hit, cached_facets = _CACHE.get(db_key, stat_key, (db_key, "facets", "verified"))
+            facets = cached_facets if (f_hit and isinstance(cached_facets, dict)) else empty_facets
+
+        result = {
             "db_exists": True,
             "total": total,
             "limit": limit,
             "offset": offset,
             "items": items,
-            "facets": _extract_facets(conn, "verified"),
+            "facets": facets,
         }
+        _CACHE.set(db_key, stat_key, page_key, result)
+        return result
     finally:
         conn.close()
+
+
+def _get_sibling_map(
+    conn: sqlite3.Connection, *, db_key: str, stat_key: str
+) -> dict[str, list[dict[str, Any]]]:
+    cache_key = (db_key, "siblings")
+    hit, cached = _CACHE.get(db_key, stat_key, cache_key)
+    if hit and isinstance(cached, dict):
+        return cached
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in conn.execute(
+        "SELECT job_key, arch, opt_level, "
+        "json_extract(record_json, '$.source_group_id') AS sgid, "
+        "json_extract(record_json, '$.compiler') AS compiler, "
+        "json_extract(record_json, '$.difficulty') AS difficulty "
+        "FROM pipeline_runs WHERE status = 'verified' AND record_json IS NOT NULL"
+    ):
+        sgid = r["sgid"]
+        if isinstance(sgid, str) and sgid:
+            buckets[sgid].append(
+                {
+                    "job_key": r["job_key"],
+                    "arch": r["arch"],
+                    "opt_level": r["opt_level"],
+                    "compiler": r["compiler"],
+                    "difficulty": r["difficulty"],
+                }
+            )
+    for entries in buckets.values():
+        entries.sort(
+            key=lambda e: (
+                str(e.get("arch") or ""),
+                str(e.get("compiler") or ""),
+                str(e.get("opt_level") or ""),
+            )
+        )
+    mapping = dict(buckets)
+    _CACHE.set(db_key, stat_key, cache_key, mapping)
+    return mapping
 
 
 def query_sample_detail(output_dir: Path, job_key: str) -> dict[str, Any] | None:
     """Return the full verified DatasetRecord for job_key."""
     db_path = output_dir / "checkpoints.sqlite3"
+    db_key = str(db_path.resolve())
+    stat_key = _db_stat_key(db_path)
+    if stat_key == "missing":
+        return None
     conn = _open_readonly(db_path)
     if conn is None:
         return None
@@ -408,21 +721,12 @@ def query_sample_detail(output_dir: Path, job_key: str) -> dict[str, Any] | None
         if isinstance(record, dict):
             record["job_key"] = row["job_key"]
             record["updated_at"] = row["updated_at"]
-            siblings: list[dict[str, Any]] = []
             sgid = record.get("source_group_id")
             if isinstance(sgid, str) and sgid:
-                sib_rows = conn.execute(
-                    "SELECT job_key, arch, opt_level, "
-                    "json_extract(record_json, '$.compiler') AS compiler, "
-                    "json_extract(record_json, '$.difficulty') AS difficulty "
-                    "FROM pipeline_runs "
-                    "WHERE status = 'verified' AND record_json IS NOT NULL "
-                    "AND json_extract(record_json, '$.source_group_id') = ? "
-                    "ORDER BY arch ASC, compiler ASC, opt_level ASC",
-                    (sgid,),
-                ).fetchall()
-                siblings = [dict(r) for r in sib_rows]
-            record["siblings"] = siblings
+                sib_map = _get_sibling_map(conn, db_key=db_key, stat_key=stat_key)
+                record["siblings"] = sib_map.get(sgid, [])
+            else:
+                record["siblings"] = []
             return record
         return None
     finally:
@@ -450,7 +754,17 @@ def query_grouped_failures(
 ) -> dict[str, Any]:
     """Group failed jobs by (error_stage, normalized first-line error signature)."""
     db_path = output_dir / "checkpoints.sqlite3"
+    db_key = str(db_path.resolve())
+    stat_key = _db_stat_key(db_path)
     empty: dict[str, Any] = {"db_exists": False, "total_failures": 0, "groups": []}
+    if stat_key == "missing":
+        return empty
+
+    cache_key = (db_key, "failures_grouped", stage, lang, arch, q)
+    hit, cached = _CACHE.get(db_key, stat_key, cache_key)
+    if hit and isinstance(cached, dict):
+        return cached
+
     conn = _open_readonly(db_path)
     if conn is None:
         return empty
@@ -488,11 +802,13 @@ def query_grouped_failures(
         groups = sorted(
             buckets.values(), key=lambda g: (-int(g["count"]), g["stage"], g["signature"])
         )
-        return {
+        result = {
             "db_exists": True,
             "total_failures": len(rows),
             "groups": groups[:100],
         }
+        _CACHE.set(db_key, stat_key, cache_key, result)
+        return result
     finally:
         conn.close()
 
@@ -508,23 +824,38 @@ def query_failures(
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    include_facets: bool = True,
 ) -> dict[str, Any]:
     """Return paginated failed pipeline jobs with stage and error message."""
     db_path = output_dir / "checkpoints.sqlite3"
+    db_key = str(db_path.resolve())
+    stat_key = _db_stat_key(db_path)
+    empty_facets = {
+        "source_lang": [],
+        "arch": [],
+        "opt_level": [],
+        "domain": [],
+        "error_stage": [],
+    }
     empty: dict[str, Any] = {
         "db_exists": False,
         "total": 0,
         "limit": limit,
         "offset": offset,
         "items": [],
-        "facets": {
-            "source_lang": [],
-            "arch": [],
-            "opt_level": [],
-            "domain": [],
-            "error_stage": [],
-        },
+        "facets": empty_facets,
     }
+    if stat_key == "missing":
+        return empty
+
+    page_key = (db_key, "failures", stage, lang, arch, opt_level, domain, q, limit, offset)
+    hit, cached_page = _CACHE.get(db_key, stat_key, page_key)
+    if hit and isinstance(cached_page, dict):
+        if include_facets and not any(cached_page["facets"].values()):
+            pass
+        else:
+            return cached_page
+
     conn = _open_readonly(db_path)
     if conn is None:
         return empty
@@ -540,9 +871,18 @@ def query_failures(
             domain=domain,
             q=q,
         )
-        total = int(
-            conn.execute(f"SELECT COUNT(*) FROM pipeline_runs WHERE {where}", params).fetchone()[0]
-        )
+        total_key = (db_key, "failures_total", stage, lang, arch, opt_level, domain, q)
+        t_hit, cached_total = _CACHE.get(db_key, stat_key, total_key)
+        if t_hit and isinstance(cached_total, int):
+            total = cached_total
+        else:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM pipeline_runs WHERE {where}", params
+                ).fetchone()[0]
+            )
+            _CACHE.set(db_key, stat_key, total_key, total)
+
         rows = conn.execute(
             "SELECT job_key, domain, source_lang, arch, opt_level, "
             "error_stage, error_message, updated_at "
@@ -550,14 +890,22 @@ def query_failures(
             "ORDER BY updated_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
-        return {
+        if include_facets:
+            facets = _extract_facets(conn, "failed", db_key=db_key, stat_key=stat_key)
+        else:
+            f_hit, cached_facets = _CACHE.get(db_key, stat_key, (db_key, "facets", "failed"))
+            facets = cached_facets if (f_hit and isinstance(cached_facets, dict)) else empty_facets
+
+        result = {
             "db_exists": True,
             "total": total,
             "limit": limit,
             "offset": offset,
             "items": [dict(r) for r in rows],
-            "facets": _extract_facets(conn, "failed"),
+            "facets": facets,
         }
+        _CACHE.set(db_key, stat_key, page_key, result)
+        return result
     finally:
         conn.close()
 
@@ -572,6 +920,283 @@ class PlaygroundRequest(BaseModel):
     arch: str = "x86_64"
     opt_level: str = "-O2"
     run_llm: bool = False
+    llm_backend: str | None = None
+    reconstructor_model: str | None = None
+    reconstructor_reasoning_effort: str | None = None
+    llm_base_url: str | None = None
+
+
+class BatchConfigRequest(BaseModel):
+    """Validated pipeline batch configuration for command rendering and optional execution."""
+
+    llm_backend: str = "opencode_cli"
+    generator_model: str = "opencode/qwen3-coder"
+    reconstructor_model: str = "opencode/qwen3-coder"
+    generator_reasoning_effort: str = "low"
+    reconstructor_reasoning_effort: str = "medium"
+    llm_base_url: str = ""
+    num_samples: int = Field(default=1000, ge=1, le=500000)
+    start_index: int = Field(default=0, ge=0)
+    langs: list[str] = Field(default_factory=lambda: list(SUPPORTED_LANGS), min_length=1)
+    archs: list[str] = Field(default_factory=lambda: list(SUPPORTED_ARCHS), min_length=1)
+    opt_levels: list[str] = Field(default_factory=lambda: list(SUPPORTED_OPT_LEVELS), min_length=1)
+    domains: list[str] = Field(default_factory=lambda: list(SUPPORTED_DOMAINS), min_length=1)
+    abi_kind: str = "multi_fn_callgraph"
+    decompiler_backend: str = "ghidra"
+    llm_workers: int = Field(default=12, ge=1, le=64)
+    cpu_workers: int = Field(default=3, ge=1, le=16)
+    min_free_disk_gb: float = Field(default=5.0, ge=1.0, le=500.0)
+    export_every: int = Field(default=250, ge=0, le=50000)
+    output_dir: str = "output_v2"
+    retry_failed: bool = False
+    enable_obfuscation: bool = False
+
+
+def _validate_batch_config(cfg: BatchConfigRequest) -> None:
+    if cfg.llm_backend not in _VALID_BACKENDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported backend: {cfg.llm_backend}")
+    if cfg.generator_reasoning_effort not in SUPPORTED_EFFORTS:
+        raise HTTPException(status_code=400, detail="Invalid generator reasoning effort.")
+    if cfg.reconstructor_reasoning_effort not in SUPPORTED_EFFORTS:
+        raise HTTPException(status_code=400, detail="Invalid reconstructor reasoning effort.")
+    if cfg.abi_kind not in SUPPORTED_ABI_KINDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported abi_kind: {cfg.abi_kind}")
+    if cfg.decompiler_backend not in SUPPORTED_DECOMPILERS:
+        raise HTTPException(status_code=400, detail="Unsupported decompiler backend.")
+    if any(lang not in SUPPORTED_LANGS for lang in cfg.langs):
+        raise HTTPException(status_code=400, detail="Unsupported language in langs.")
+    if any(arch not in SUPPORTED_ARCHS for arch in cfg.archs):
+        raise HTTPException(status_code=400, detail="Unsupported arch in archs.")
+    if any(opt not in SUPPORTED_OPT_LEVELS for opt in cfg.opt_levels):
+        raise HTTPException(status_code=400, detail="Unsupported opt_level in opt_levels.")
+    if any(dom not in SUPPORTED_DOMAINS for dom in cfg.domains):
+        raise HTTPException(status_code=400, detail="Unsupported domain in domains.")
+    if not cfg.generator_model.strip() or not cfg.reconstructor_model.strip():
+        raise HTTPException(status_code=400, detail="Generator and reconstructor models required.")
+    if any(ch in cfg.output_dir for ch in ("..", "\n", "\r", ";", "|", "&")):
+        raise HTTPException(status_code=400, detail="Invalid output_dir path.")
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value)
+
+
+def _toml_list(values: list[str]) -> str:
+    return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def _build_cli_args(
+    cfg: BatchConfigRequest, *, output_dir_override: str | None = None
+) -> list[str]:
+    args = [
+        "--backend",
+        cfg.llm_backend,
+        "--generator-model",
+        cfg.generator_model.strip(),
+        "--reconstructor-model",
+        cfg.reconstructor_model.strip(),
+        "--generator-effort",
+        cfg.generator_reasoning_effort,
+        "--reconstructor-effort",
+        cfg.reconstructor_reasoning_effort,
+        "--num-samples",
+        str(cfg.num_samples),
+        "--llm-workers",
+        str(cfg.llm_workers),
+        "--cpu-workers",
+        str(cfg.cpu_workers),
+        "--min-free-disk-gb",
+        str(cfg.min_free_disk_gb),
+        "--langs",
+        ",".join(cfg.langs),
+        "--archs",
+        ",".join(cfg.archs),
+        "--opt-levels",
+        ",".join(o.lstrip("-") for o in cfg.opt_levels),
+        "--output-dir",
+        output_dir_override or cfg.output_dir.strip() or "output",
+    ]
+    if cfg.start_index > 0:
+        args.extend(["--start-index", str(cfg.start_index)])
+    if len(cfg.domains) < len(SUPPORTED_DOMAINS):
+        args.extend(["--domains", ",".join(cfg.domains)])
+    if cfg.export_every > 0:
+        args.extend(["--export-every", str(cfg.export_every)])
+    if cfg.retry_failed:
+        args.append("--retry-failed")
+    if cfg.enable_obfuscation:
+        args.append("--enable-obfuscation")
+    return args
+
+
+def render_batch_config(cfg: BatchConfigRequest) -> dict[str, str]:
+    """Render TOML config and ready-to-run PowerShell / CLI / Docker commands."""
+    _validate_batch_config(cfg)
+    toml_lines = [
+        "# Generated by OpenDecompile WebUI",
+        f"llm_backend = {_toml_str(cfg.llm_backend)}",
+        f"generator_model = {_toml_str(cfg.generator_model.strip())}",
+        f"reconstructor_model = {_toml_str(cfg.reconstructor_model.strip())}",
+        f"generator_reasoning_effort = {_toml_str(cfg.generator_reasoning_effort)}",
+        f"reconstructor_reasoning_effort = {_toml_str(cfg.reconstructor_reasoning_effort)}",
+    ]
+    if cfg.llm_base_url.strip():
+        toml_lines.append(f"llm_base_url = {_toml_str(cfg.llm_base_url.strip())}")
+    toml_lines.extend(
+        [
+            "",
+            f"num_samples = {cfg.num_samples}",
+            f"start_index = {cfg.start_index}",
+            f"output_dir = {_toml_str(cfg.output_dir.strip() or 'output')}",
+            f"langs = {_toml_list(cfg.langs)}",
+            f"archs = {_toml_list(cfg.archs)}",
+            f"opt_levels = {_toml_list(cfg.opt_levels)}",
+            f"domains = {_toml_list(cfg.domains)}",
+            f"abi_kind = {_toml_str(cfg.abi_kind)}",
+            f"decompiler_backend = {_toml_str(cfg.decompiler_backend)}",
+            "",
+            f"llm_workers = {cfg.llm_workers}",
+            f"cpu_workers = {cfg.cpu_workers}",
+            f"min_free_disk_gb = {cfg.min_free_disk_gb}",
+            f"export_every = {cfg.export_every}",
+            f"retry_failed = {'true' if cfg.retry_failed else 'false'}",
+            f"enable_obfuscation = {'true' if cfg.enable_obfuscation else 'false'}",
+            "",
+        ]
+    )
+
+    out_dir = cfg.output_dir.strip() or "output"
+    cli_args = _build_cli_args(cfg)
+    cli_cmd = "python -m scripts.run_pipeline " + " ".join(shlex.quote(a) for a in cli_args)
+
+    ps_parts = [
+        r".\scripts\run_docker.ps1",
+        f"-Backend {cfg.llm_backend}",
+        f"-OutputDir {out_dir}",
+        f"-NumSamples {cfg.num_samples}",
+        f"-LlmWorkers {cfg.llm_workers}",
+        f"-CpuWorkers {cfg.cpu_workers}",
+        f"-MinFreeDiskGb {cfg.min_free_disk_gb}",
+        f'-GeneratorModel "{cfg.generator_model.strip()}"',
+        f'-ReconstructorModel "{cfg.reconstructor_model.strip()}"',
+        f"-GeneratorEffort {cfg.generator_reasoning_effort}",
+        f"-ReconstructorEffort {cfg.reconstructor_reasoning_effort}",
+    ]
+    if cfg.llm_base_url.strip():
+        ps_parts.append(f'-LlmBaseUrl "{cfg.llm_base_url.strip()}"')
+    if cfg.retry_failed:
+        ps_parts.append("-RetryFailed")
+    ps_extra: list[str] = []
+    if set(cfg.langs) != set(SUPPORTED_LANGS):
+        ps_extra.extend(["--langs", ",".join(cfg.langs)])
+    if set(cfg.archs) != set(SUPPORTED_ARCHS):
+        ps_extra.extend(["--archs", ",".join(cfg.archs)])
+    if set(cfg.opt_levels) != set(SUPPORTED_OPT_LEVELS):
+        ps_extra.extend(["--opt-levels", ",".join(o.lstrip("-") for o in cfg.opt_levels)])
+    if len(cfg.domains) < len(SUPPORTED_DOMAINS):
+        ps_extra.extend(["--domains", ",".join(cfg.domains)])
+    if cfg.start_index > 0:
+        ps_extra.extend(["--start-index", str(cfg.start_index)])
+    if cfg.export_every > 0:
+        ps_extra.extend(["--export-every", str(cfg.export_every)])
+    if cfg.enable_obfuscation:
+        ps_extra.append("--enable-obfuscation")
+    if ps_extra:
+        ps_parts.extend(ps_extra)
+
+    docker_args = _build_cli_args(cfg, output_dir_override="/workspace/output")
+    docker_cmd = (
+        f'docker run --rm --cpus 4 --memory 8g -v "${{PWD}}/{out_dir}:/workspace/output" '
+        "ghidra-re-dataset python -m scripts.run_pipeline "
+        + " ".join(shlex.quote(a) for a in docker_args)
+    )
+
+    return {
+        "toml": "\n".join(toml_lines),
+        "powershell": " ".join(ps_parts),
+        "cli": cli_cmd,
+        "docker": docker_cmd,
+    }
+
+
+class _BatchRunner:
+    """Optional subprocess manager for launching scripts.run_pipeline from the UI.
+
+    Only active when explicitly enabled (``--enable-runner`` / ``OPENDECOMPILE_ENABLE_RUNNER=1``).
+    The UI server itself continues to access SQLite strictly read-only.
+    """
+
+    def __init__(self, output_dir: Path) -> None:
+        self._output_dir = output_dir
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._started_at: str | None = None
+        self._command: str | None = None
+        self._config: dict[str, Any] | None = None
+        self._logs: deque[str] = deque(maxlen=400)
+
+    def _read_output(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            with self._lock:
+                self._logs.append(line.rstrip("\r\n"))
+
+    def status(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._proc is None:
+                return None
+            rc = self._proc.poll()
+            return {
+                "pid": self._proc.pid,
+                "running": rc is None,
+                "exit_code": rc,
+                "started_at": self._started_at,
+                "command": self._command,
+                "config": self._config,
+                "log_tail": list(self._logs)[-120:],
+            }
+
+    def start(self, cfg: BatchConfigRequest) -> dict[str, Any]:
+        _validate_batch_config(cfg)
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                raise HTTPException(status_code=409, detail="A batch is already running.")
+            rendered = render_batch_config(cfg)
+            cfg_path = Path(tempfile.gettempdir()) / f"opendecompile_ui_batch_{os.getpid()}.toml"
+            cfg_path.write_text(rendered["toml"], encoding="utf-8")
+            cmd = [
+                sys.executable,
+                "-m",
+                "scripts.run_pipeline",
+                "--config",
+                str(cfg_path),
+                "--output-dir",
+                str(self._output_dir),
+            ]
+            self._logs.clear()
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            self._started_at = datetime.now(UTC).isoformat()
+            self._command = " ".join(shlex.quote(c) for c in cmd)
+            self._config = cfg.model_dump()
+            threading.Thread(target=self._read_output, args=(self._proc,), daemon=True).start()
+        return self.status() or {}
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return {"stopped": False, "detail": "No active batch running."}
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+            return {"stopped": True, "exit_code": self._proc.poll()}
 
 
 def _detect_binary_format(data: bytes) -> str:
@@ -594,6 +1219,7 @@ def create_app(
     web_dist: Path | None = None,
     *,
     enable_playground: bool | None = None,
+    enable_runner: bool | None = None,
 ) -> FastAPI:
     """Create the decoupled FastAPI application serving read-only API + static WebUI."""
     resolved_output = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
@@ -603,13 +1229,21 @@ def create_app(
         if enable_playground is not None
         else os.environ.get("OPENDECOMPILE_ENABLE_PLAYGROUND", "").lower() in ("1", "true", "yes")
     )
+    runner_enabled = (
+        enable_runner
+        if enable_runner is not None
+        else os.environ.get("OPENDECOMPILE_ENABLE_RUNNER", "").lower() in ("1", "true", "yes")
+    )
+    pipeline_available = importlib.util.find_spec("src.config") is not None
+    runner = _BatchRunner(resolved_output)
 
     app = FastAPI(
         title="OpenDecompile UI",
         description="Read-only live monitor and sample inspector for OpenDecompile.",
-        version="0.1.0",
+        version="0.2.0",
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     # Allow local Vite dev server during development
     app.add_middleware(
         CORSMiddleware,
@@ -633,8 +1267,9 @@ def create_app(
         opt_level: str | None = None,
         domain: str | None = None,
         q: str | None = None,
-        limit: int = Query(default=50, ge=1, le=200),
+        limit: int = Query(default=30, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        include_facets: bool = Query(default=True),
     ) -> dict[str, Any]:
         return query_samples(
             resolved_output,
@@ -645,6 +1280,7 @@ def create_app(
             q=q,
             limit=limit,
             offset=offset,
+            include_facets=include_facets,
         )
 
     @app.get("/api/samples/{job_key:path}")
@@ -662,8 +1298,9 @@ def create_app(
         opt_level: str | None = None,
         domain: str | None = None,
         q: str | None = None,
-        limit: int = Query(default=50, ge=1, le=200),
+        limit: int = Query(default=30, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        include_facets: bool = Query(default=True),
     ) -> dict[str, Any]:
         return query_failures(
             resolved_output,
@@ -675,6 +1312,7 @@ def create_app(
             q=q,
             limit=limit,
             offset=offset,
+            include_facets=include_facets,
         )
 
     @app.get("/api/failures/grouped")
@@ -692,18 +1330,78 @@ def create_app(
             q=q,
         )
 
+    @app.get("/api/runner/status")
+    def runner_status() -> dict[str, Any]:
+        return {
+            "enabled": runner_enabled and pipeline_available,
+            "flag_enabled": runner_enabled,
+            "pipeline_available": pipeline_available,
+            "active_run": runner.status(),
+            "providers": PROVIDER_CATALOG,
+            "options": {
+                "langs": list(SUPPORTED_LANGS),
+                "archs": list(SUPPORTED_ARCHS),
+                "opt_levels": list(SUPPORTED_OPT_LEVELS),
+                "domains": list(SUPPORTED_DOMAINS),
+                "efforts": list(SUPPORTED_EFFORTS),
+                "decompilers": list(SUPPORTED_DECOMPILERS),
+                "abi_kinds": list(SUPPORTED_ABI_KINDS),
+            },
+        }
+
+    @app.post("/api/runner/render")
+    def runner_render(req: BatchConfigRequest) -> dict[str, str]:
+        return render_batch_config(req)
+
+    @app.post("/api/runner/start")
+    def runner_start(req: BatchConfigRequest) -> dict[str, Any]:
+        if not runner_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail="Batch launcher is disabled. Start ui_server with --enable-runner or OPENDECOMPILE_ENABLE_RUNNER=1.",
+            )
+        if not pipeline_available:
+            raise HTTPException(
+                status_code=400,
+                detail="Pipeline runtime is not installed in the lightweight UI image. Copy the rendered command or run the UI inside ghidra-re-dataset.",
+            )
+        return runner.start(req)
+
+    @app.post("/api/runner/stop")
+    def runner_stop() -> dict[str, Any]:
+        if not runner_enabled:
+            raise HTTPException(status_code=403, detail="Batch launcher is disabled.")
+        return runner.stop()
+
     @app.get("/api/playground/status")
     def playground_status() -> dict[str, Any]:
-        from src.config import PipelineConfig
+        ghidra_ok = False
+        default_backend = "opencode_cli"
+        default_model = "opencode/qwen3-coder"
+        default_effort = "medium"
+        try:
+            from src.config import PipelineConfig
 
-        cfg = PipelineConfig()
-        ghidra_ok = cfg.analyze_headless_path.is_file() and os.access(
-            cfg.analyze_headless_path, os.X_OK
-        )
+            cfg = PipelineConfig()
+            ghidra_ok = cfg.analyze_headless_path.is_file() and os.access(
+                cfg.analyze_headless_path, os.X_OK
+            )
+            default_backend = str(cfg.llm_backend)
+            default_model = cfg.reconstructor_model
+            default_effort = cfg.reconstructor_reasoning_effort
+        except ImportError:
+            pass
         return {
-            "enabled": playground_enabled,
+            "enabled": playground_enabled and pipeline_available,
+            "flag_enabled": playground_enabled,
+            "pipeline_available": pipeline_available,
             "ghidra_available": ghidra_ok,
             "supported_formats": [".exe", ".dll", ".so", ".o", ".elf", ".bin"],
+            "default_backend": default_backend,
+            "default_model": default_model,
+            "default_effort": default_effort,
+            "providers": PROVIDER_CATALOG,
+            "efforts": list(SUPPORTED_EFFORTS),
         }
 
     @app.post("/api/playground/analyze")
@@ -712,6 +1410,11 @@ def create_app(
             raise HTTPException(
                 status_code=403,
                 detail="Playground is disabled. Start ui_server with --enable-playground or OPENDECOMPILE_ENABLE_PLAYGROUND=1.",
+            )
+        if not pipeline_available:
+            raise HTTPException(
+                status_code=400,
+                detail="Pipeline runtime is not installed in the lightweight UI image. Run the UI inside ghidra-re-dataset to use Playground.",
             )
         try:
             raw_bytes = base64.b64decode(req.content_b64, validate=True)
@@ -722,11 +1425,27 @@ def create_app(
         if len(raw_bytes) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
 
-        from src.config import Architecture, OptLevel, PipelineConfig, SourceLang
+        from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
         from src.decompiler_backends import create_decompiler
         from src.ghidra_runner import GhidraError
 
-        cfg = PipelineConfig()
+        overrides: dict[str, Any] = {}
+        if req.llm_backend:
+            if req.llm_backend not in _VALID_BACKENDS:
+                raise HTTPException(
+                    status_code=400, detail=f"Unsupported backend: {req.llm_backend}"
+                )
+            overrides["llm_backend"] = LLMBackend(req.llm_backend)
+        if req.reconstructor_model and req.reconstructor_model.strip():
+            overrides["reconstructor_model"] = req.reconstructor_model.strip()
+        if req.reconstructor_reasoning_effort:
+            if req.reconstructor_reasoning_effort not in SUPPORTED_EFFORTS:
+                raise HTTPException(status_code=400, detail="Invalid reasoning effort.")
+            overrides["reconstructor_reasoning_effort"] = req.reconstructor_reasoning_effort
+        if req.llm_base_url and req.llm_base_url.strip():
+            overrides["llm_base_url"] = req.llm_base_url.strip()
+
+        cfg = PipelineConfig(**overrides)
         fmt = _detect_binary_format(raw_bytes)
         safe_name = Path(req.filename).name or "sample.bin"
 
@@ -752,6 +1471,8 @@ def create_app(
             "elapsed_seconds": round(decomp.elapsed_seconds, 2),
             "reasoning_trace": None,
             "reconstructed_code": None,
+            "llm_backend": str(cfg.llm_backend) if req.run_llm else None,
+            "reconstructor_model": cfg.reconstructor_model if req.run_llm else None,
         }
         if req.run_llm:
             from src.llm_client import AsyncLLMClient, LLMClientError
@@ -783,7 +1504,7 @@ def create_app(
             last_fp: str | None = None
             ticks_since_ping = 0
             while True:
-                fp = await asyncio.to_thread(_get_fingerprint, db_path)
+                fp = _get_fingerprint(db_path)
                 if fp != last_fp:
                     last_fp = fp
                     payload = await asyncio.to_thread(query_overview, resolved_output)
@@ -794,7 +1515,7 @@ def create_app(
                     if ticks_since_ping >= 10:
                         yield ": keep-alive\n\n"
                         ticks_since_ping = 0
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(2.0)
 
         return StreamingResponse(
             _stream(),
@@ -851,12 +1572,18 @@ def main() -> None:
         action="store_true",
         help="Enable the static Bring Your Own Binary Playground (.exe/.dll/.so/.o).",
     )
+    parser.add_argument(
+        "--enable-runner",
+        action="store_true",
+        help="Enable launching/stopping pipeline batches as subprocesses from the WebUI.",
+    )
     args = parser.parse_args()
     uvicorn.run(
         create_app(
             output_dir=args.output_dir,
             web_dist=args.web_dist,
             enable_playground=True if args.enable_playground else None,
+            enable_runner=True if args.enable_runner else None,
         ),
         host=args.host,
         port=args.port,

@@ -101,17 +101,24 @@
 }
 
 @layer base {
+  html {
+    font-size: 16px;
+  }
+
   html,
   body {
     background-color: var(--canvas);
     color: var(--foreground);
     font-family: var(--font-sans);
-    font-size: 14px;
-    line-height: 1.45;
+    line-height: 1.5;
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     color-scheme: dark;
+  }
+
+  body {
+    font-size: 0.9375rem;
   }
 
   * {

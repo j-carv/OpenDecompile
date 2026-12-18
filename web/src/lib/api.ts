@@ -139,6 +139,7 @@ export interface ListQuery {
   q?: string;
   limit?: number;
   offset?: number;
+  include_facets?: boolean;
 }
 
 function buildParams(query: ListQuery): string {
@@ -160,10 +161,83 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface ProviderInfo {
+  id: string;
+  label: string;
+  description: string;
+  default_model: string;
+  models: string[];
+}
+
+export interface BatchConfig {
+  llm_backend: string;
+  generator_model: string;
+  reconstructor_model: string;
+  generator_reasoning_effort: string;
+  reconstructor_reasoning_effort: string;
+  llm_base_url: string;
+  num_samples: number;
+  start_index: number;
+  langs: string[];
+  archs: string[];
+  opt_levels: string[];
+  domains: string[];
+  abi_kind: string;
+  decompiler_backend: string;
+  llm_workers: number;
+  cpu_workers: number;
+  min_free_disk_gb: number;
+  export_every: number;
+  output_dir: string;
+  retry_failed: boolean;
+  enable_obfuscation: boolean;
+}
+
+export interface RenderedBatchConfig {
+  toml: string;
+  powershell: string;
+  cli: string;
+  docker: string;
+}
+
+export interface ActiveBatchRun {
+  pid: number;
+  running: boolean;
+  exit_code: number | null;
+  started_at: string;
+  command: string;
+  config: BatchConfig;
+  log_tail: string[];
+}
+
+export interface RunnerStatus {
+  enabled: boolean;
+  flag_enabled: boolean;
+  pipeline_available: boolean;
+  active_run: ActiveBatchRun | null;
+  providers: ProviderInfo[];
+  options: {
+    langs: string[];
+    archs: string[];
+    opt_levels: string[];
+    domains: string[];
+    efforts: string[];
+    decompilers: string[];
+    abi_kinds: string[];
+  };
+}
+
 export interface PlaygroundStatus {
   enabled: boolean;
+  flag_enabled: boolean;
+  pipeline_available: boolean;
   ghidra_available: boolean;
   supported_formats: string[];
+  default_backend: string;
+  default_model: string;
+  default_effort: string;
+  providers: ProviderInfo[];
+  efforts: string[];
 }
 
 export interface PlaygroundAnalyzeRequest {
@@ -174,6 +248,10 @@ export interface PlaygroundAnalyzeRequest {
   arch: string;
   opt_level: string;
   run_llm: boolean;
+  llm_backend?: string;
+  reconstructor_model?: string;
+  reconstructor_reasoning_effort?: string;
+  llm_base_url?: string;
 }
 
 export interface PlaygroundResult {
@@ -185,6 +263,27 @@ export interface PlaygroundResult {
   elapsed_seconds: number;
   reasoning_trace: string | null;
   reconstructed_code: string | null;
+  llm_backend?: string | null;
+  reconstructor_model?: string | null;
+}
+
+async function postJson<T>(url: string, payload?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: payload !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: payload !== undefined ? JSON.stringify(payload) : undefined,
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
 }
 
 export const api = {
@@ -197,24 +296,13 @@ export const api = {
     fetchJson<PaginatedResponse<FailureItem>>(`/api/failures${buildParams(query)}`, signal),
   groupedFailures: (query: ListQuery, signal?: AbortSignal) =>
     fetchJson<GroupedFailuresResponse>(`/api/failures/grouped${buildParams(query)}`, signal),
+  runnerStatus: (signal?: AbortSignal) => fetchJson<RunnerStatus>("/api/runner/status", signal),
+  runnerRender: (payload: BatchConfig) =>
+    postJson<RenderedBatchConfig>("/api/runner/render", payload),
+  runnerStart: (payload: BatchConfig) => postJson<ActiveBatchRun>("/api/runner/start", payload),
+  runnerStop: () => postJson<{ stopped: boolean; detail?: string }>("/api/runner/stop"),
   playgroundStatus: (signal?: AbortSignal) =>
     fetchJson<PlaygroundStatus>("/api/playground/status", signal),
-  playgroundAnalyze: async (payload: PlaygroundAnalyzeRequest): Promise<PlaygroundResult> => {
-    const res = await fetch("/api/playground/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      let detail = res.statusText;
-      try {
-        const body = (await res.json()) as { detail?: string };
-        if (body.detail) detail = body.detail;
-      } catch {
-        // ignore
-      }
-      throw new Error(detail);
-    }
-    return (await res.json()) as PlaygroundResult;
-  },
+  playgroundAnalyze: (payload: PlaygroundAnalyzeRequest) =>
+    postJson<PlaygroundResult>("/api/playground/analyze", payload),
 };

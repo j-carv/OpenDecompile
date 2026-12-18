@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, Loader2, Search, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
@@ -23,7 +23,16 @@ interface FailuresViewProps {
   refreshTick: number;
 }
 
-const PAGE_SIZE = 40;
+const PAGE_SIZE = 30;
+type FailureFacets = PaginatedResponse<FailureItem>["facets"];
+
+const EMPTY_FACETS: FailureFacets = {
+  source_lang: [],
+  arch: [],
+  opt_level: [],
+  domain: [],
+  error_stage: [],
+};
 
 function stageVariant(stage: string | null): "destructive" | "warning" | "neutral" {
   if (stage === "trivial") return "warning";
@@ -49,24 +58,33 @@ export function FailuresView({
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lang, setLang] = useState("");
   const [arch, setArch] = useState("");
-  const [offset, setOffset] = useState(0);
 
-  const [list, setList] = useState<PaginatedResponse<FailureItem> | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const appendControllerRef = useRef<AbortController | null>(null);
+
+  const [items, setItems] = useState<FailureItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [dbExists, setDbExists] = useState(false);
+  const [facets, setFacets] = useState<FailureFacets>(EMPTY_FACETS);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [grouped, setGrouped] = useState<GroupedFailuresResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
       setDebouncedSearch(search);
-      setOffset(0);
-    }, 200);
+    }, 220);
     return () => window.clearTimeout(t);
   }, [search]);
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading((prev) => (list === null ? true : prev));
+    appendControllerRef.current?.abort();
+    setLoadingMore(false);
+    setLoading(true);
     api
       .failures(
         {
@@ -75,12 +93,17 @@ export function FailuresView({
           lang,
           arch,
           limit: PAGE_SIZE,
-          offset,
+          offset: 0,
+          include_facets: true,
         },
         controller.signal
       )
       .then((res) => {
-        setList(res);
+        setItems(res.items);
+        setTotal(res.total);
+        setDbExists(res.db_exists);
+        setFacets(res.facets);
+        setLoadedOnce(true);
         setError(null);
       })
       .catch((err: unknown) => {
@@ -89,8 +112,70 @@ export function FailuresView({
       })
       .finally(() => setLoading(false));
     return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedSearch, initialStage, lang, arch, offset, refreshTick]);
+  }, [debouncedSearch, initialStage, lang, arch, refreshTick]);
+
+  const hasMore = items.length < total;
+
+  const loadMore = useCallback(() => {
+    if (loading || loadingMore || !hasMore) return;
+    appendControllerRef.current?.abort();
+    const controller = new AbortController();
+    appendControllerRef.current = controller;
+    setLoadingMore(true);
+    api
+      .failures(
+        {
+          q: debouncedSearch,
+          stage: initialStage,
+          lang,
+          arch,
+          limit: PAGE_SIZE,
+          offset: items.length,
+          include_facets: false,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        setItems((prev) => {
+          const seen = new Set(prev.map((i) => i.job_key));
+          const merged = [...prev];
+          for (const row of res.items) {
+            if (!seen.has(row.job_key)) {
+              seen.add(row.job_key);
+              merged.push(row);
+            }
+          }
+          return merged;
+        });
+        setTotal(res.total);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError(err instanceof Error ? err.message : "Failed to load more failures");
+      })
+      .finally(() => setLoadingMore(false));
+  }, [loading, loadingMore, hasMore, debouncedSearch, initialStage, lang, arch, items.length]);
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    const root = listScrollRef.current;
+    if (mode !== "list" || !sentinel || !root || !hasMore || loadingMore || loading) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadMore();
+        }
+      },
+      { root, rootMargin: "220px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [mode, hasMore, loadingMore, loading, loadMore]);
+
+  useEffect(() => {
+    return () => appendControllerRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (mode !== "grouped") return;
@@ -104,8 +189,6 @@ export function FailuresView({
       });
     return () => controller.abort();
   }, [mode, debouncedSearch, initialStage, lang, arch, refreshTick]);
-
-  const items = list?.items ?? [];
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -131,11 +214,9 @@ export function FailuresView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [items, mode, selectedJobKey, onSelectJobKey]);
 
-  const total = list?.total ?? 0;
   const selected = items.find((i) => i.job_key === selectedJobKey) ?? null;
   const hasFilters = Boolean(search || initialStage || lang || arch);
-  const start = total === 0 ? 0 : offset + 1;
-  const end = Math.min(total, offset + items.length);
+  const remaining = Math.max(0, total - items.length);
 
   function clearFilters() {
     setSearch("");
@@ -143,38 +224,37 @@ export function FailuresView({
     onStageChange("");
     setLang("");
     setArch("");
-    setOffset(0);
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 gap-1.5">
+    <div className="flex h-full min-h-0 flex-1 gap-2">
       <section
         className={cn(
           "island flex min-h-0 flex-col overflow-hidden",
-          selectedJobKey ? "hidden w-full shrink-0 lg:flex lg:w-[340px] xl:w-[360px]" : "flex-1"
+          selectedJobKey ? "hidden w-full shrink-0 lg:flex lg:w-[380px] xl:w-[410px]" : "flex-1"
         )}
       >
-        <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5">
-          <div className="flex items-baseline gap-2">
-            <h1 className="text-xs font-semibold text-foreground">Failures</h1>
-            {list?.db_exists && (
-              <span className="font-mono text-[11px] tabular-nums text-subtle-foreground">
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="text-sm font-semibold text-foreground">Failures</h1>
+            {dbExists && (
+              <span className="font-mono text-xs tabular-nums text-subtle-foreground">
                 {formatNumber(total)}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             {hasFilters && (
-              <Button variant="ghost" size="sm" onClick={clearFilters} className="h-6 px-2 text-xs">
+              <Button variant="ghost" size="sm" onClick={clearFilters}>
                 Clear
               </Button>
             )}
-            <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-[11px]">
+            <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-xs">
               <button
                 type="button"
                 onClick={() => setMode("list")}
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                  "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
                   mode === "list"
                     ? "bg-island text-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -186,7 +266,7 @@ export function FailuresView({
                 type="button"
                 onClick={() => setMode("grouped")}
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                  "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
                   mode === "grouped"
                     ? "bg-island text-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -200,13 +280,13 @@ export function FailuresView({
 
         <div
           className={cn(
-            "shrink-0 border-b border-border p-3",
-            selectedJobKey ? "space-y-2" : "flex flex-wrap items-center gap-2"
+            "shrink-0 border-b border-border p-3.5",
+            selectedJobKey ? "space-y-2.5" : "flex flex-wrap items-center gap-2.5"
           )}
         >
-          <div className={cn("relative", selectedJobKey ? "w-full" : "min-w-[200px] flex-1")}>
+          <div className={cn("relative", selectedJobKey ? "w-full" : "min-w-[240px] flex-1")}>
             <Search
-              className="pointer-events-none absolute left-2.5 top-2 size-4 text-subtle-foreground"
+              className="pointer-events-none absolute left-3 top-2.5 size-4 text-subtle-foreground"
               strokeWidth={1.75}
             />
             <Input
@@ -214,7 +294,7 @@ export function FailuresView({
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search key, domain, or error"
               aria-label="Filter failures"
-              className="pl-8"
+              className="pl-9"
             />
           </div>
           <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex items-center gap-2")}>
@@ -222,12 +302,9 @@ export function FailuresView({
               aria-label="Stage"
               placeholder="All stages"
               value={initialStage}
-              onChange={(e) => {
-                onStageChange(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => onStageChange(e.target.value)}
             >
-              {(list?.facets.error_stage ?? []).map((v) => (
+              {(facets.error_stage ?? []).map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -237,12 +314,9 @@ export function FailuresView({
               aria-label="Language"
               placeholder="All langs"
               value={lang}
-              onChange={(e) => {
-                setLang(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => setLang(e.target.value)}
             >
-              {(list?.facets.source_lang ?? []).map((v) => (
+              {facets.source_lang.map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -252,12 +326,9 @@ export function FailuresView({
               aria-label="Architecture"
               placeholder="All archs"
               value={arch}
-              onChange={(e) => {
-                setArch(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => setArch(e.target.value)}
             >
-              {(list?.facets.arch ?? []).map((v) => (
+              {facets.arch.map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -267,18 +338,18 @@ export function FailuresView({
         </div>
 
         {error && (
-          <div className="border-b border-destructive/25 bg-destructive-soft px-4 py-2 text-xs text-destructive">
+          <div className="border-b border-destructive/25 bg-destructive-soft px-4 py-2.5 text-sm text-destructive">
             {error}
           </div>
         )}
 
-        {loading && !list ? (
-          <div className="space-y-2 p-4">
+        {loading && !loadedOnce ? (
+          <div className="space-y-2.5 p-4">
             {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-14 w-full" />
+              <Skeleton key={i} className="h-16 w-full" />
             ))}
           </div>
-        ) : !list?.db_exists ? (
+        ) : !dbExists ? (
           <EmptyState
             title="No failures recorded"
             description="Failed jobs and their stage diagnostics will appear here once the pipeline starts."
@@ -295,24 +366,22 @@ export function FailuresView({
                 <button
                   key={`${g.stage}:${g.signature}`}
                   type="button"
-                  onClick={() => {
-                    onSelectJobKey(g.sample_job_key);
-                  }}
-                  className="block w-full px-3.5 py-2.5 text-left transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
+                  onClick={() => onSelectJobKey(g.sample_job_key)}
+                  className="block w-full px-4 py-3 text-left transition-colors duration-100 hover:bg-surface-hover cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs font-medium tabular-nums text-primary">
+                      <span className="font-mono text-sm font-medium tabular-nums text-primary">
                         {formatNumber(g.count)}×
                       </span>
                       <Badge variant={stageVariant(g.stage)}>{g.stage}</Badge>
                     </div>
-                    <span className="font-mono text-[10px] tabular-nums text-subtle-foreground">
+                    <span className="font-mono text-xs tabular-nums text-subtle-foreground">
                       {formatRelativeTime(g.last_seen)}
                     </span>
                   </div>
-                  <p className="mt-1 truncate font-mono text-xs text-foreground">{g.signature}</p>
-                  <p className="mt-0.5 truncate font-mono text-[10px] text-subtle-foreground">
+                  <p className="mt-1.5 truncate font-mono text-sm text-foreground">{g.signature}</p>
+                  <p className="mt-0.5 truncate font-mono text-xs text-subtle-foreground">
                     e.g. {g.sample_job_key}
                   </p>
                 </button>
@@ -325,7 +394,10 @@ export function FailuresView({
             description={hasFilters ? "Try clearing one or more filters." : "Zero failed jobs."}
           />
         ) : (
-          <div className="code-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-border">
+          <div
+            ref={listScrollRef}
+            className="code-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-border"
+          >
             {items.map((item) => {
               const active = item.job_key === selectedJobKey;
               const firstLine = (item.error_message ?? "").split("\n")[0];
@@ -335,14 +407,14 @@ export function FailuresView({
                   type="button"
                   onClick={() => onSelectJobKey(item.job_key)}
                   className={cn(
-                    "block w-full px-3.5 py-2 text-left transition-colors duration-100 cursor-pointer",
+                    "block w-full px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
                     active ? "bg-selection" : "hover:bg-surface-hover"
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span
                       className={cn(
-                        "truncate font-mono text-xs",
+                        "truncate font-mono text-sm",
                         active ? "font-medium text-foreground" : "text-secondary-foreground"
                       )}
                     >
@@ -353,11 +425,11 @@ export function FailuresView({
                     </Badge>
                   </div>
                   {firstLine && (
-                    <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                    <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
                       {firstLine}
                     </p>
                   )}
-                  <div className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[10px] text-subtle-foreground">
+                  <div className="mt-1 flex items-center justify-between gap-2 font-mono text-xs text-subtle-foreground">
                     <span>
                       {item.source_lang} / {item.arch} / {item.opt_level}
                     </span>
@@ -366,41 +438,39 @@ export function FailuresView({
                 </button>
               );
             })}
+
+            <div ref={sentinelRef} className="px-4 py-3 text-center">
+              {loadingMore ? (
+                <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  Loading more failures...
+                </span>
+              ) : hasMore ? (
+                <Button variant="secondary" size="sm" onClick={loadMore}>
+                  Load more ({formatNumber(remaining)} remaining)
+                </Button>
+              ) : (
+                <span className="text-xs text-subtle-foreground">
+                  Showing all {formatNumber(items.length)} failures
+                </span>
+              )}
+            </div>
           </div>
         )}
 
-        {mode === "list" && total > PAGE_SIZE && (
-          <footer className="flex h-9 shrink-0 items-center justify-between border-t border-border px-3 text-xs text-muted-foreground">
-            <span className="font-mono text-[11px] tabular-nums">
-              {formatNumber(start)}–{formatNumber(end)} of {formatNumber(total)}
+        {mode === "list" && loadedOnce && total > 0 && (
+          <footer className="flex h-10 shrink-0 items-center justify-between border-t border-border px-4 text-xs text-muted-foreground">
+            <span className="font-mono tabular-nums">
+              Loaded {formatNumber(items.length)} of {formatNumber(total)}
             </span>
-            <div className="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={offset === 0}
-                onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                aria-label="Previous page"
-              >
-                <ChevronLeft className="size-3.5" strokeWidth={1.75} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={offset + PAGE_SIZE >= total}
-                onClick={() => setOffset((o) => o + PAGE_SIZE)}
-                aria-label="Next page"
-              >
-                <ChevronRight className="size-3.5" strokeWidth={1.75} />
-              </Button>
-            </div>
+            {loading && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
           </footer>
         )}
       </section>
 
       {selectedJobKey && (
         <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-3.5">
+          <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
             <div className="flex min-w-0 items-center gap-2">
               <Button
                 variant="ghost"
@@ -409,9 +479,9 @@ export function FailuresView({
                 className="lg:hidden"
                 aria-label="Back to failures"
               >
-                <ArrowLeft className="size-3.5" strokeWidth={1.75} />
+                <ArrowLeft className="size-4" strokeWidth={1.75} />
               </Button>
-              <h2 className="truncate font-mono text-xs font-medium text-foreground">
+              <h2 className="truncate font-mono text-sm font-medium text-foreground">
                 {selectedJobKey}
               </h2>
             </div>
@@ -421,20 +491,20 @@ export function FailuresView({
               onClick={() => onSelectJobKey(null)}
               aria-label="Close inspector"
             >
-              <X className="size-3.5" strokeWidth={1.75} />
+              <X className="size-4" strokeWidth={1.75} />
             </Button>
           </header>
 
           {selected ? (
             <>
-              <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface/40 px-3.5 py-1.5 text-[11px] text-muted-foreground">
+              <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border bg-surface/40 px-4 py-2 text-xs text-muted-foreground">
                 <Badge variant={stageVariant(selected.error_stage)}>
                   {selected.error_stage ?? "unknown"}
                 </Badge>
                 <span className="font-mono text-foreground">
                   {selected.source_lang} / {selected.arch} / {selected.opt_level}
                 </span>
-                <span className="h-3 w-px bg-border" aria-hidden="true" />
+                <span className="h-3.5 w-px bg-border" aria-hidden="true" />
                 <span>{selected.domain}</span>
                 <span className="ml-auto font-mono tabular-nums text-subtle-foreground">
                   {formatRelativeTime(selected.updated_at)}
@@ -448,8 +518,8 @@ export function FailuresView({
             </>
           ) : (
             <EmptyState
-              title="Failure not on current page"
-              description="Clear filters or return to the failure list to inspect another job."
+              title="Failure not yet loaded"
+              description="Scroll down to load more entries or search for this job_key to inspect it."
             />
           )}
         </section>

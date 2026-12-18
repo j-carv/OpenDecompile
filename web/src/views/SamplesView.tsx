@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Download, Search, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, Check, Copy, Download, Loader2, Search, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { DiffView } from "@/components/DiffView";
 import { EmptyState } from "@/components/EmptyState";
@@ -21,8 +21,16 @@ interface SamplesViewProps {
   refreshTick: number;
 }
 
-const PAGE_SIZE = 40;
+const PAGE_SIZE = 30;
 type InspectorTab = "compare" | "pseudo" | "disasm" | "reasoning";
+type SampleFacets = PaginatedResponse<SampleSummary>["facets"];
+
+const EMPTY_FACETS: SampleFacets = {
+  source_lang: [],
+  arch: [],
+  opt_level: [],
+  domain: [],
+};
 
 function difficultyVariant(diff: string | null): "neutral" | "warning" | "accent" {
   if (diff === "hard") return "accent";
@@ -48,7 +56,6 @@ export function SamplesView({
   const [lang, setLang] = useState("");
   const [arch, setArch] = useState("");
   const [optLevel, setOptLevel] = useState("");
-  const [offset, setOffset] = useState(0);
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("compare");
   const [compareMode, setCompareMode] = useState<"split" | "diff">("split");
@@ -58,9 +65,18 @@ export function SamplesView({
   const leftScrollRef = useRef<HTMLDivElement | null>(null);
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
   const syncingScrollRef = useRef(false);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const detailCacheRef = useRef<Map<string, SampleDetail>>(new Map());
+  const appendControllerRef = useRef<AbortController | null>(null);
 
-  const [list, setList] = useState<PaginatedResponse<SampleSummary> | null>(null);
+  const [items, setItems] = useState<SampleSummary[]>([]);
+  const [total, setTotal] = useState(0);
+  const [dbExists, setDbExists] = useState(false);
+  const [facets, setFacets] = useState<SampleFacets>(EMPTY_FACETS);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [listLoading, setListLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
   const [detail, setDetail] = useState<SampleDetail | null>(null);
@@ -72,21 +88,22 @@ export function SamplesView({
     setLang(initialFilter.lang ?? "");
     setArch(initialFilter.arch ?? "");
     setOptLevel(initialFilter.opt_level ?? "");
-    setOffset(0);
     onConsumeInitialFilter?.();
   }, [initialFilter, onConsumeInitialFilter]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
       setDebouncedSearch(search);
-      setOffset(0);
-    }, 200);
+    }, 220);
     return () => window.clearTimeout(t);
   }, [search]);
 
+  // Initial / filter / live-refresh load (resets to first page)
   useEffect(() => {
     const controller = new AbortController();
-    setListLoading((prev) => (list === null ? true : prev));
+    appendControllerRef.current?.abort();
+    setLoadingMore(false);
+    setListLoading(true);
     api
       .samples(
         {
@@ -95,12 +112,17 @@ export function SamplesView({
           arch,
           opt_level: optLevel,
           limit: PAGE_SIZE,
-          offset,
+          offset: 0,
+          include_facets: true,
         },
         controller.signal
       )
       .then((res) => {
-        setList(res);
+        setItems(res.items);
+        setTotal(res.total);
+        setDbExists(res.db_exists);
+        setFacets(res.facets);
+        setLoadedOnce(true);
         setListError(null);
       })
       .catch((err: unknown) => {
@@ -109,8 +131,71 @@ export function SamplesView({
       })
       .finally(() => setListLoading(false));
     return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedSearch, lang, arch, optLevel, offset, refreshTick]);
+  }, [debouncedSearch, lang, arch, optLevel, refreshTick]);
+
+  const hasMore = items.length < total;
+
+  const loadMore = useCallback(() => {
+    if (listLoading || loadingMore || !hasMore) return;
+    appendControllerRef.current?.abort();
+    const controller = new AbortController();
+    appendControllerRef.current = controller;
+    setLoadingMore(true);
+    api
+      .samples(
+        {
+          q: debouncedSearch,
+          lang,
+          arch,
+          opt_level: optLevel,
+          limit: PAGE_SIZE,
+          offset: items.length,
+          include_facets: false,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        setItems((prev) => {
+          const seen = new Set(prev.map((i) => i.job_key));
+          const merged = [...prev];
+          for (const row of res.items) {
+            if (!seen.has(row.job_key)) {
+              seen.add(row.job_key);
+              merged.push(row);
+            }
+          }
+          return merged;
+        });
+        setTotal(res.total);
+        setListError(null);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setListError(err instanceof Error ? err.message : "Failed to load more samples");
+      })
+      .finally(() => setLoadingMore(false));
+  }, [listLoading, loadingMore, hasMore, debouncedSearch, lang, arch, optLevel, items.length]);
+
+  // Infinite scroll sentinel
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    const root = listScrollRef.current;
+    if (!sentinel || !root || !hasMore || loadingMore || listLoading) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadMore();
+        }
+      },
+      { root, rootMargin: "220px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, listLoading, loadMore]);
+
+  useEffect(() => {
+    return () => appendControllerRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (!selectedJobKey) {
@@ -118,12 +203,26 @@ export function SamplesView({
       setDetailError(null);
       return;
     }
+    const cached = detailCacheRef.current.get(selectedJobKey);
+    if (cached) {
+      setDetail(cached);
+      setDetailError(null);
+      setDetailLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setDetailLoading(true);
     setDetailError(null);
     api
       .sampleDetail(selectedJobKey, controller.signal)
-      .then((res) => setDetail(res))
+      .then((res) => {
+        if (detailCacheRef.current.size >= 40) {
+          const oldest = detailCacheRef.current.keys().next().value;
+          if (oldest) detailCacheRef.current.delete(oldest);
+        }
+        detailCacheRef.current.set(selectedJobKey, res);
+        setDetail(res);
+      })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
         setDetailError(err instanceof Error ? err.message : "Failed to load sample detail");
@@ -132,8 +231,6 @@ export function SamplesView({
       .finally(() => setDetailLoading(false));
     return () => controller.abort();
   }, [selectedJobKey]);
-
-  const items = list?.items ?? [];
 
   // Keyboard-first IDE navigation: j/k (or arrows), 1-4 tabs, w wrap, Escape close
   useEffect(() => {
@@ -183,9 +280,7 @@ export function SamplesView({
   }
 
   const hasFilters = Boolean(search || lang || arch || optLevel);
-  const total = list?.total ?? 0;
-  const start = total === 0 ? 0 : offset + 1;
-  const end = Math.min(total, offset + items.length);
+  const remaining = Math.max(0, total - items.length);
 
   function clearFilters() {
     setSearch("");
@@ -193,31 +288,30 @@ export function SamplesView({
     setLang("");
     setArch("");
     setOptLevel("");
-    setOffset(0);
   }
 
   const siblings = detail?.siblings ?? [];
 
   return (
-    <div className="flex h-full min-h-0 flex-1 gap-1.5">
+    <div className="flex h-full min-h-0 flex-1 gap-2">
       {/* Master list island */}
       <section
         className={cn(
           "island flex min-h-0 flex-col overflow-hidden",
-          selectedJobKey ? "hidden w-full shrink-0 lg:flex lg:w-[320px] xl:w-[340px]" : "flex-1"
+          selectedJobKey ? "hidden w-full shrink-0 lg:flex lg:w-[360px] xl:w-[390px]" : "flex-1"
         )}
       >
-        <header className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3.5">
-          <div className="flex items-baseline gap-2">
-            <h1 className="text-xs font-semibold text-foreground">Samples</h1>
-            {list?.db_exists && (
-              <span className="font-mono text-[11px] tabular-nums text-subtle-foreground">
+        <header className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="text-sm font-semibold text-foreground">Samples</h1>
+            {dbExists && (
+              <span className="font-mono text-xs tabular-nums text-subtle-foreground">
                 {formatNumber(total)}
               </span>
             )}
           </div>
           {hasFilters && (
-            <Button variant="ghost" size="sm" onClick={clearFilters} className="h-6 px-2 text-xs">
+            <Button variant="ghost" size="sm" onClick={clearFilters}>
               Clear
             </Button>
           )}
@@ -225,13 +319,13 @@ export function SamplesView({
 
         <div
           className={cn(
-            "shrink-0 border-b border-border p-3",
-            selectedJobKey ? "space-y-2" : "flex flex-wrap items-center gap-2"
+            "shrink-0 border-b border-border p-3.5",
+            selectedJobKey ? "space-y-2.5" : "flex flex-wrap items-center gap-2.5"
           )}
         >
-          <div className={cn("relative", selectedJobKey ? "w-full" : "min-w-[200px] flex-1")}>
+          <div className={cn("relative", selectedJobKey ? "w-full" : "min-w-[240px] flex-1")}>
             <Search
-              className="pointer-events-none absolute left-2.5 top-2 size-4 text-subtle-foreground"
+              className="pointer-events-none absolute left-3 top-2.5 size-4 text-subtle-foreground"
               strokeWidth={1.75}
             />
             <Input
@@ -239,7 +333,7 @@ export function SamplesView({
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filter by key or domain"
               aria-label="Filter samples"
-              className="pl-8"
+              className="pl-9"
             />
           </div>
           <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex items-center gap-2")}>
@@ -247,12 +341,9 @@ export function SamplesView({
               aria-label="Language"
               placeholder="All langs"
               value={lang}
-              onChange={(e) => {
-                setLang(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => setLang(e.target.value)}
             >
-              {(list?.facets.source_lang ?? []).map((v) => (
+              {facets.source_lang.map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -262,12 +353,9 @@ export function SamplesView({
               aria-label="Architecture"
               placeholder="All archs"
               value={arch}
-              onChange={(e) => {
-                setArch(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => setArch(e.target.value)}
             >
-              {(list?.facets.arch ?? []).map((v) => (
+              {facets.arch.map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -277,12 +365,9 @@ export function SamplesView({
               aria-label="Optimization"
               placeholder="All opts"
               value={optLevel}
-              onChange={(e) => {
-                setOptLevel(e.target.value);
-                setOffset(0);
-              }}
+              onChange={(e) => setOptLevel(e.target.value)}
             >
-              {(list?.facets.opt_level ?? []).map((v) => (
+              {facets.opt_level.map((v) => (
                 <option key={v} value={v}>
                   {v}
                 </option>
@@ -292,18 +377,18 @@ export function SamplesView({
         </div>
 
         {listError && (
-          <div className="border-b border-destructive/25 bg-destructive-soft px-4 py-2 text-xs text-destructive">
+          <div className="border-b border-destructive/25 bg-destructive-soft px-4 py-2.5 text-sm text-destructive">
             {listError}
           </div>
         )}
 
-        {listLoading && !list ? (
-          <div className="space-y-2 p-4">
+        {listLoading && !loadedOnce ? (
+          <div className="space-y-2.5 p-4">
             {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-12 w-full" />
+              <Skeleton key={i} className="h-14 w-full" />
             ))}
           </div>
-        ) : !list?.db_exists ? (
+        ) : !dbExists ? (
           <EmptyState
             title="No verified samples yet"
             description="Verified samples will appear here as soon as the pipeline writes to checkpoints.sqlite3."
@@ -318,7 +403,10 @@ export function SamplesView({
             }
           />
         ) : (
-          <div className="code-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-border">
+          <div
+            ref={listScrollRef}
+            className="code-scroll min-h-0 flex-1 overflow-y-auto divide-y divide-border"
+          >
             {items.map((item) => {
               const active = item.job_key === selectedJobKey;
               return (
@@ -327,65 +415,63 @@ export function SamplesView({
                   type="button"
                   onClick={() => onSelectJobKey(item.job_key)}
                   className={cn(
-                    "flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors duration-100 cursor-pointer",
+                    "flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
                     active ? "bg-selection" : "hover:bg-surface-hover"
                   )}
                 >
                   <div className="min-w-0">
                     <div
                       className={cn(
-                        "truncate font-mono text-xs",
+                        "truncate font-mono text-sm",
                         active ? "font-medium text-foreground" : "text-secondary-foreground"
                       )}
                     >
                       {item.job_key}
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-subtle-foreground">
+                    <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs text-subtle-foreground">
                       <span className="font-sans text-muted-foreground">{item.domain}</span>
                       <span>{item.source_lang}</span>
                       <span>{item.arch}</span>
                       <span>{item.opt_level}</span>
                     </div>
                   </div>
-                  <div className="flex shrink-0 flex-col items-end gap-0.5">
+                  <div className="flex shrink-0 flex-col items-end gap-1">
                     {item.difficulty && (
                       <Badge variant={difficultyVariant(item.difficulty)}>{item.difficulty}</Badge>
                     )}
-                    <span className="font-mono text-[10px] tabular-nums text-subtle-foreground">
+                    <span className="font-mono text-xs tabular-nums text-subtle-foreground">
                       {formatRelativeTime(item.updated_at)}
                     </span>
                   </div>
                 </button>
               );
             })}
+
+            <div ref={sentinelRef} className="px-4 py-3 text-center">
+              {loadingMore ? (
+                <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  Loading more samples...
+                </span>
+              ) : hasMore ? (
+                <Button variant="secondary" size="sm" onClick={loadMore}>
+                  Load more ({formatNumber(remaining)} remaining)
+                </Button>
+              ) : (
+                <span className="text-xs text-subtle-foreground">
+                  Showing all {formatNumber(items.length)} samples
+                </span>
+              )}
+            </div>
           </div>
         )}
 
-        {total > PAGE_SIZE && (
-          <footer className="flex h-9 shrink-0 items-center justify-between border-t border-border px-3 text-xs text-muted-foreground">
-            <span className="font-mono text-[11px] tabular-nums">
-              {formatNumber(start)}–{formatNumber(end)} of {formatNumber(total)}
+        {loadedOnce && total > 0 && (
+          <footer className="flex h-10 shrink-0 items-center justify-between border-t border-border px-4 text-xs text-muted-foreground">
+            <span className="font-mono tabular-nums">
+              Loaded {formatNumber(items.length)} of {formatNumber(total)}
             </span>
-            <div className="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={offset === 0}
-                onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                aria-label="Previous page"
-              >
-                <ChevronLeft className="size-3.5" strokeWidth={1.75} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={offset + PAGE_SIZE >= total}
-                onClick={() => setOffset((o) => o + PAGE_SIZE)}
-                aria-label="Next page"
-              >
-                <ChevronRight className="size-3.5" strokeWidth={1.75} />
-              </Button>
-            </div>
+            {listLoading && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
           </footer>
         )}
       </section>
@@ -395,8 +481,8 @@ export function SamplesView({
         <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {detailLoading ? (
             <>
-              <header className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3.5">
-                <span className="truncate font-mono text-xs text-muted-foreground">
+              <header className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
+                <span className="truncate font-mono text-sm text-muted-foreground">
                   {selectedJobKey}
                 </span>
                 <Button
@@ -405,7 +491,7 @@ export function SamplesView({
                   onClick={() => onSelectJobKey(null)}
                   aria-label="Close inspector"
                 >
-                  <X className="size-3.5" strokeWidth={1.75} />
+                  <X className="size-4" strokeWidth={1.75} />
                 </Button>
               </header>
               <div className="space-y-3 p-4">
@@ -415,8 +501,8 @@ export function SamplesView({
             </>
           ) : detailError || !detail ? (
             <>
-              <header className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3.5">
-                <span className="truncate font-mono text-xs text-muted-foreground">
+              <header className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
+                <span className="truncate font-mono text-sm text-muted-foreground">
                   {selectedJobKey}
                 </span>
                 <Button
@@ -425,7 +511,7 @@ export function SamplesView({
                   onClick={() => onSelectJobKey(null)}
                   aria-label="Close inspector"
                 >
-                  <X className="size-3.5" strokeWidth={1.75} />
+                  <X className="size-4" strokeWidth={1.75} />
                 </Button>
               </header>
               <EmptyState
@@ -439,8 +525,7 @@ export function SamplesView({
               onValueChange={(v) => setInspectorTab(v as InspectorTab)}
               className="flex min-h-0 flex-1 flex-col"
             >
-              {/* Integrated IDE editor tab bar */}
-              <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-3">
+              <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-3.5">
                 <div className="flex h-full min-w-0 items-center gap-2">
                   <Button
                     variant="ghost"
@@ -449,7 +534,7 @@ export function SamplesView({
                     className="lg:hidden"
                     aria-label="Back to samples"
                   >
-                    <ArrowLeft className="size-3.5" strokeWidth={1.75} />
+                    <ArrowLeft className="size-4" strokeWidth={1.75} />
                   </Button>
                   <TabsList>
                     <TabsTrigger value="compare">Compare</TabsTrigger>
@@ -460,12 +545,12 @@ export function SamplesView({
                 </div>
                 <div className="flex min-w-0 items-center gap-2">
                   {inspectorTab === "compare" && (
-                    <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-[11px]">
+                    <div className="flex items-center rounded-md border border-border bg-surface p-0.5 text-xs">
                       <button
                         type="button"
                         onClick={() => setCompareMode("split")}
                         className={cn(
-                          "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                          "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
                           compareMode === "split"
                             ? "bg-island text-foreground"
                             : "text-muted-foreground hover:text-foreground"
@@ -477,7 +562,7 @@ export function SamplesView({
                         type="button"
                         onClick={() => setCompareMode("diff")}
                         className={cn(
-                          "rounded px-2 py-0.5 font-medium transition-colors cursor-pointer",
+                          "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
                           compareMode === "diff"
                             ? "bg-island text-foreground"
                             : "text-muted-foreground hover:text-foreground"
@@ -493,30 +578,29 @@ export function SamplesView({
                     onClick={() => onSelectJobKey(null)}
                     aria-label="Close inspector"
                   >
-                    <X className="size-3.5" strokeWidth={1.75} />
+                    <X className="size-4" strokeWidth={1.75} />
                   </Button>
                 </div>
               </header>
 
-              {/* Single clean metadata strip */}
-              <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface/40 px-3.5 py-1.5 text-[11px] text-muted-foreground">
+              <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border bg-surface/40 px-4 py-2 text-xs text-muted-foreground">
                 <Badge variant="success">verified</Badge>
                 <span className="font-mono text-foreground">
                   {detail.source_lang}
                   {detail.compiler ? ` / ${detail.compiler}` : ""} / {detail.arch} /{" "}
                   {detail.opt_level}
                 </span>
-                <span className="h-3 w-px bg-border" aria-hidden="true" />
+                <span className="h-3.5 w-px bg-border" aria-hidden="true" />
                 <span>{detail.domain}</span>
                 {detail.difficulty && (
                   <>
-                    <span className="h-3 w-px bg-border" aria-hidden="true" />
+                    <span className="h-3.5 w-px bg-border" aria-hidden="true" />
                     <span>{detail.difficulty}</span>
                   </>
                 )}
                 {detail.fuzz_tests_passed !== null && (
                   <>
-                    <span className="h-3 w-px bg-border" aria-hidden="true" />
+                    <span className="h-3.5 w-px bg-border" aria-hidden="true" />
                     <span className="font-mono tabular-nums">
                       {formatNumber(detail.fuzz_tests_passed)} fuzz
                     </span>
@@ -532,7 +616,7 @@ export function SamplesView({
                     {formatNumber(detail.branch_count)} branches
                   </span>
                 )}
-                <div className="ml-auto flex items-center gap-1">
+                <div className="ml-auto flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -547,17 +631,17 @@ export function SamplesView({
                         window.setTimeout(() => setCopiedInfo(false), 1600);
                       });
                     }}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
-                    title="Copy sample ID and metadata for bug reports"
+                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                    title="Copy sample ID and metadata"
                   >
                     {copiedInfo ? (
                       <>
-                        <Check className="size-3 text-success" strokeWidth={1.75} />
+                        <Check className="size-3.5 text-success" strokeWidth={1.75} />
                         Copied
                       </>
                     ) : (
                       <>
-                        <Copy className="size-3" strokeWidth={1.75} />
+                        <Copy className="size-3.5" strokeWidth={1.75} />
                         Copy info
                       </>
                     )}
@@ -575,18 +659,17 @@ export function SamplesView({
                       a.click();
                       URL.revokeObjectURL(url);
                     }}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
                     title="Download sample as JSON"
                   >
-                    <Download className="size-3" strokeWidth={1.75} />
+                    <Download className="size-3.5" strokeWidth={1.75} />
                     JSON
                   </button>
                 </div>
               </div>
 
-              {/* Same-algorithm sibling variant switcher */}
               {siblings.length > 1 && (
-                <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border px-3.5 py-1.5 text-[11px]">
+                <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border px-4 py-2 text-xs">
                   <span className="shrink-0 text-subtle-foreground">Variants:</span>
                   {siblings.map((sib) => {
                     const isCurrent = sib.job_key === detail.job_key;
@@ -599,7 +682,7 @@ export function SamplesView({
                         type="button"
                         onClick={() => onSelectJobKey(sib.job_key)}
                         className={cn(
-                          "shrink-0 rounded px-2 py-0.5 font-mono transition-colors cursor-pointer",
+                          "shrink-0 rounded px-2.5 py-1 font-mono transition-colors cursor-pointer",
                           isCurrent
                             ? "bg-selection text-foreground font-medium"
                             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
@@ -674,7 +757,7 @@ export function SamplesView({
                 value="reasoning"
                 className="code-scroll min-h-0 flex-1 overflow-y-auto bg-canvas/55 p-6"
               >
-                <div className="max-w-[72ch] whitespace-pre-wrap text-[13.5px] leading-[1.7] text-foreground">
+                <div className="max-w-[76ch] whitespace-pre-wrap text-sm leading-[1.75] text-foreground">
                   {detail.reasoning_trace || "No reasoning trace recorded."}
                 </div>
               </TabsContent>

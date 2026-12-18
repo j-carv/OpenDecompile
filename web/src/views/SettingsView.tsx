@@ -462,7 +462,8 @@ export function SettingsView({
                     Container &amp; Toolchain Diagnostics
                   </div>
                   <span className="font-mono text-xs text-subtle-foreground">
-                    output_dir: {data.runtime.output_dir}
+                    output: {data.runtime.output_dir} · env:{" "}
+                    {data.runtime.env_file_path ?? ".env"}
                   </span>
                 </div>
 

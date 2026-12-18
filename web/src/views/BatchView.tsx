@@ -4,7 +4,9 @@ import {
   Copy,
   Cpu,
   Download,
+  FileArchive,
   Layers,
+  Loader2,
   Play,
   SlidersHorizontal,
   Sparkles,
@@ -23,6 +25,7 @@ import {
   api,
   type ActiveBatchRun,
   type BatchConfig,
+  type ExportSummary,
   type RenderedBatchConfig,
   type RunnerStatus,
 } from "@/lib/api";
@@ -191,6 +194,8 @@ export function BatchView() {
   const [renderError, setRenderError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportResult, setExportResult] = useState<ExportSummary | null>(null);
   const [activeRun, setActiveRun] = useState<ActiveBatchRun | null>(null);
   const [copiedTab, setCopiedTab] = useState<string | null>(null);
   const [outputTab, setOutputTab] = useState<"powershell" | "cli" | "docker" | "toml" | "logs">(
@@ -358,6 +363,20 @@ export function BatchView() {
     }
   }
 
+  async function handleExport() {
+    setExporting(true);
+    setActionError(null);
+    setExportResult(null);
+    try {
+      const summary = await api.exportParquet();
+      setExportResult(summary);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Export failed");
+    } finally {
+      setExporting(false);
+    }
+  }
+
   function copyCurrent(tab: "powershell" | "cli" | "docker" | "toml") {
     const text = rendered?.[tab];
     if (!text) return;
@@ -383,9 +402,9 @@ export function BatchView() {
   const sameModel = config.generator_model === config.reconstructor_model;
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 xl:flex-row">
+    <div className="code-scroll flex h-full min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-y-auto lg:flex-row lg:overflow-hidden">
       {/* Left island: Batch configurator */}
-      <section className="island flex min-h-0 w-full flex-col overflow-hidden xl:w-[580px] xl:shrink-0">
+      <section className="island flex min-h-[420px] w-full shrink-0 flex-col overflow-hidden lg:min-h-0 lg:w-[440px] xl:w-[500px] 2xl:w-[540px]">
         <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
           <div className="flex items-center gap-2.5">
             <span className="flex size-7 items-center justify-center rounded-lg border border-primary/25 bg-primary-soft text-primary">
@@ -844,7 +863,7 @@ export function BatchView() {
       </section>
 
       {/* Right island: Summary, launcher actions & rendered commands */}
-      <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <section className="island flex min-h-[420px] min-w-0 flex-1 flex-col overflow-hidden lg:min-h-0">
         <div className="shrink-0 space-y-4 border-b border-border p-4">
           <div className="grid grid-cols-3 gap-3">
             <div className="rounded-xl border border-border bg-canvas/50 px-4 py-3">
@@ -906,12 +925,42 @@ export function BatchView() {
               <Download className="size-3.5" />
               Download .toml
             </Button>
+            <Button
+              variant="secondary"
+              onClick={() => void handleExport()}
+              disabled={exporting || !status?.pipeline_available}
+            >
+              {exporting ? (
+                <>
+                  <Loader2 className="size-3.5 animate-spin" />
+                  Exporting...
+                </>
+              ) : (
+                <>
+                  <FileArchive className="size-3.5 text-primary" />
+                  Export Parquet
+                </>
+              )}
+            </Button>
             {activeRun && !activeRun.running && (
               <Badge variant={activeRun.exit_code === 0 ? "success" : "destructive"}>
                 last exit: {activeRun.exit_code ?? "?"}
               </Badge>
             )}
           </div>
+
+          {exportResult && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-success/30 bg-success-soft px-3.5 py-2 text-xs text-success">
+              <span>
+                Exported {formatNumber(exportResult.deduplicated_records)} unique records (
+                {formatNumber(exportResult.train_count)} train /{" "}
+                {formatNumber(exportResult.test_count)} test)
+              </span>
+              <span className="font-mono text-[11px] opacity-90">
+                {exportResult.train_parquet}
+              </span>
+            </div>
+          )}
 
           {status && !status.enabled && (
             <div className="flex items-start gap-2.5 rounded-lg border border-border bg-surface/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
@@ -938,7 +987,7 @@ export function BatchView() {
           }
           className="flex min-h-0 flex-1 flex-col"
         >
-          <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+          <header className="flex h-12 shrink-0 items-center justify-between overflow-x-auto border-b border-border px-4">
             <TabsList>
               <TabsTrigger value="powershell">PowerShell (Docker)</TabsTrigger>
               <TabsTrigger value="cli">CLI</TabsTrigger>

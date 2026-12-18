@@ -1054,6 +1054,23 @@ class SettingsUpdateRequest(BaseModel):
     max_repair_attempts: int | None = Field(default=None, ge=0, le=3)
 
 
+def _resolve_env_path() -> Path:
+    explicit = os.environ.get("OPENDECOMPILE_ENV_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    data_dir = Path("/data")
+    if data_dir.is_dir():
+        return data_dir / ".env"
+    return Path(".env")
+
+
+def _load_persisted_env() -> None:
+    env_path = _resolve_env_path()
+    for key, val in _read_env_file(env_path).items():
+        if key and val and key not in os.environ:
+            os.environ[key] = val
+
+
 def _mask_secret(value: str) -> str | None:
     cleaned = value.strip()
     if not cleaned:
@@ -1078,6 +1095,7 @@ def _read_env_file(env_path: Path) -> dict[str, str]:
 
 def _write_env_updates(env_path: Path, updates: dict[str, str | None]) -> bool:
     try:
+        env_path.parent.mkdir(parents=True, exist_ok=True)
         existing_lines = (
             env_path.read_text(encoding="utf-8", errors="replace").splitlines()
             if env_path.is_file()
@@ -1112,7 +1130,7 @@ def _collect_settings_snapshot(
     runner_enabled: bool,
     pipeline_available: bool,
 ) -> dict[str, Any]:
-    env_path = Path(".env")
+    env_path = _resolve_env_path()
     file_env = _read_env_file(env_path)
 
     def _get(name: str, default: str = "") -> str:
@@ -1155,6 +1173,7 @@ def _collect_settings_snapshot(
         "tools": tools,
         "runtime": {
             "output_dir": str(output_dir),
+            "env_file_path": str(env_path),
             "env_file_exists": env_path.is_file(),
             "runner_enabled": runner_enabled and pipeline_available,
             "playground_enabled": playground_enabled and pipeline_available,
@@ -1461,6 +1480,7 @@ def create_app(
     """Create the decoupled FastAPI application serving read-only API + static WebUI."""
     resolved_output = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
     resolved_dist = Path(web_dist) if web_dist is not None else DEFAULT_WEB_DIST
+    _load_persisted_env()
     playground_enabled = (
         enable_playground
         if enable_playground is not None
@@ -1621,7 +1641,7 @@ def create_app(
             updates["GHIDRA_RE_MAX_REPAIR_ATTEMPTS"] = val
             os.environ["GHIDRA_RE_MAX_REPAIR_ATTEMPTS"] = val
 
-        persisted = _write_env_updates(Path(".env"), updates)
+        persisted = _write_env_updates(_resolve_env_path(), updates)
         snapshot = _collect_settings_snapshot(
             resolved_output,
             playground_enabled=playground_enabled,
@@ -1630,6 +1650,63 @@ def create_app(
         )
         snapshot["persisted_to_env"] = persisted
         return snapshot
+
+    @app.post("/api/export")
+    async def export_parquet() -> dict[str, Any]:
+        if not pipeline_available:
+            raise HTTPException(
+                status_code=400,
+                detail="Pipeline runtime is not installed in the lightweight UI image.",
+            )
+        db_path = resolved_output / "checkpoints.sqlite3"
+        if not db_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Checkpoint database not found at {db_path}.",
+            )
+
+        def _do_export() -> dict[str, Any]:
+            from src.exporter import (
+                DatasetRecord,
+                export_dataset_to_parquet,
+                export_records_to_jsonl,
+            )
+
+            conn = _open_readonly(db_path)
+            if conn is None:
+                raise RuntimeError("Could not open checkpoints.sqlite3")
+            try:
+                rows = conn.execute(
+                    "SELECT record_json FROM pipeline_runs "
+                    "WHERE status = 'verified' AND record_json IS NOT NULL "
+                    "ORDER BY updated_at ASC"
+                ).fetchall()
+            finally:
+                conn.close()
+
+            records = [DatasetRecord.model_validate_json(r["record_json"]) for r in rows]
+            if not records:
+                raise ValueError("No verified records available to export yet.")
+
+            summary = export_dataset_to_parquet(records, resolved_output)
+            jsonl_path = export_records_to_jsonl(records, resolved_output / "verified.jsonl")
+            return {
+                "total_input_records": summary.total_input_records,
+                "deduplicated_records": summary.deduplicated_records,
+                "duplicates_removed": summary.duplicates_removed,
+                "train_count": summary.train_count,
+                "test_count": summary.test_count,
+                "train_parquet": str(summary.train_parquet),
+                "test_parquet": str(summary.test_parquet),
+                "jsonl_path": str(jsonl_path),
+            }
+
+        try:
+            return await asyncio.to_thread(_do_export)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Export failed: {exc}") from exc
 
     @app.get("/api/runner/status")
     def runner_status() -> dict[str, Any]:

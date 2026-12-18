@@ -3,8 +3,10 @@ import {
   Activity,
   AlertTriangle,
   Cpu,
+  FileArchive,
   FileCode2,
   HardDrive,
+  Loader2,
   PanelLeft,
   Pause,
   Play,
@@ -48,6 +50,8 @@ export function App() {
   const [streamState, setStreamState] = useState<StreamState>("connecting");
   const [paused, setPaused] = useState(() => !loadUiPrefs().autoConnectLive);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [exportingParquet, setExportingParquet] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const [selectedSample, setSelectedSample] = useState<string | null>(null);
   const [selectedFailure, setSelectedFailure] = useState<string | null>(null);
@@ -256,7 +260,40 @@ export function App() {
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-3">
+        <div className="flex shrink-0 items-center gap-2.5">
+          {overview?.db_exists && overview.verified > 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={exportingParquet}
+              onClick={() => {
+                setExportingParquet(true);
+                setExportNotice(null);
+                void api
+                  .exportParquet()
+                  .then((res) => {
+                    setExportNotice(
+                      `Parquet: ${formatNumber(res.train_count)}t / ${formatNumber(res.test_count)}v`
+                    );
+                    window.setTimeout(() => setExportNotice(null), 5000);
+                  })
+                  .catch((err: unknown) => {
+                    setExportNotice(err instanceof Error ? err.message : "Export failed");
+                    window.setTimeout(() => setExportNotice(null), 5000);
+                  })
+                  .finally(() => setExportingParquet(false));
+              }}
+              className="hidden h-7 px-2.5 text-xs sm:inline-flex"
+              title="Export verified samples to Parquet & JSONL"
+            >
+              {exportingParquet ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <FileArchive className="size-3.5 text-primary" />
+              )}
+              <span>{exportNotice ?? "Export Parquet"}</span>
+            </Button>
+          )}
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}

@@ -309,12 +309,24 @@ export interface SettingsData {
   tools: Record<string, boolean>;
   runtime: {
     output_dir: string;
+    env_file_path?: string;
     env_file_exists: boolean;
     runner_enabled: boolean;
     playground_enabled: boolean;
     pipeline_available: boolean;
   };
   persisted_to_env?: boolean;
+}
+
+export interface ExportSummary {
+  total_input_records: number;
+  deduplicated_records: number;
+  duplicates_removed: number;
+  train_count: number;
+  test_count: number;
+  train_parquet: string;
+  test_parquet: string;
+  jsonl_path: string;
 }
 
 export interface SettingsUpdatePayload {
@@ -464,4 +476,5 @@ export const api = {
   settings: (signal?: AbortSignal) => fetchJson<SettingsData>("/api/settings", signal),
   saveSettings: (payload: SettingsUpdatePayload) =>
     postJson<SettingsData>("/api/settings", payload),
+  exportParquet: () => postJson<ExportSummary>("/api/export"),
 };

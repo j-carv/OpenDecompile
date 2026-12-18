@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Settings,
   SlidersHorizontal,
 } from "lucide-react";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -20,8 +21,9 @@ import { FailuresView } from "@/views/FailuresView";
 import { OverviewView, type SampleFilterPatch } from "@/views/OverviewView";
 import { PlaygroundView } from "@/views/PlaygroundView";
 import { SamplesView } from "@/views/SamplesView";
+import { loadUiPrefs, SettingsView } from "@/views/SettingsView";
 
-type Route = "overview" | "samples" | "failures" | "batches" | "playground";
+type Route = "overview" | "samples" | "failures" | "batches" | "playground" | "settings";
 type StreamState = "connecting" | "live" | "paused" | "disconnected";
 
 function overviewChanged(prev: OverviewData | null, next: OverviewData): boolean {
@@ -36,7 +38,7 @@ function overviewChanged(prev: OverviewData | null, next: OverviewData): boolean
 
 export function App() {
   const [route, setRoute] = useState<Route>("overview");
-  const [railExpanded, setRailExpanded] = useState(true);
+  const [railExpanded, setRailExpanded] = useState(() => loadUiPrefs().defaultSidebarExpanded);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingSampleFilter, setPendingSampleFilter] = useState<SampleFilterPatch | null>(null);
 
@@ -44,7 +46,7 @@ export function App() {
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [streamState, setStreamState] = useState<StreamState>("connecting");
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(() => !loadUiPrefs().autoConnectLive);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [selectedSample, setSelectedSample] = useState<string | null>(null);
@@ -213,7 +215,9 @@ export function App() {
           ? "Failures"
           : route === "batches"
             ? "Batches"
-            : "Playground";
+            : route === "playground"
+              ? "Playground"
+              : "Settings";
   const activeKey = route === "samples" ? selectedSample : route === "failures" ? selectedFailure : null;
 
   return (
@@ -305,6 +309,16 @@ export function App() {
               ) : (
                 <Pause className="size-4" strokeWidth={1.75} />
               )}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setRoute("settings")}
+              className={cn(route === "settings" && "bg-selection text-primary")}
+              aria-label="Settings"
+              title="Settings"
+            >
+              <Settings className="size-4" strokeWidth={1.75} />
             </Button>
           </div>
         </div>
@@ -427,6 +441,9 @@ export function App() {
             )}
             {route === "batches" && <BatchView />}
             {route === "playground" && <PlaygroundView />}
+            {route === "settings" && (
+              <SettingsView onPrefsChanged={(prefs) => setRailExpanded(prefs.defaultSidebarExpanded)} />
+            )}
           </div>
         </main>
       </div>

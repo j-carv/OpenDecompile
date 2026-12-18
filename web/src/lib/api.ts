@@ -275,6 +275,47 @@ export interface PlaygroundResult {
   reconstructor_model?: string | null;
 }
 
+export interface SecretStatus {
+  configured: boolean;
+  masked: string | null;
+}
+
+export interface SettingsData {
+  secrets: Record<string, SecretStatus>;
+  defaults: {
+    llm_base_url: string;
+    opencode_zen_base_url: string;
+    min_free_disk_gb: number;
+    ghidra_timeout_seconds: number;
+    max_repair_attempts: number;
+  };
+  auth_files: {
+    codex_auth: boolean;
+    opencode_auth: boolean;
+  };
+  tools: Record<string, boolean>;
+  runtime: {
+    output_dir: string;
+    env_file_exists: boolean;
+    runner_enabled: boolean;
+    playground_enabled: boolean;
+    pipeline_available: boolean;
+  };
+  persisted_to_env?: boolean;
+}
+
+export interface SettingsUpdatePayload {
+  openrouter_api_key?: string;
+  opencode_api_key?: string;
+  llm_api_key?: string;
+  hf_token?: string;
+  llm_base_url?: string;
+  opencode_zen_base_url?: string;
+  min_free_disk_gb?: number;
+  ghidra_timeout_seconds?: number;
+  max_repair_attempts?: number;
+}
+
 async function postJson<T>(url: string, payload?: unknown): Promise<T> {
   const res = await fetch(url, {
     method: "POST",
@@ -327,4 +368,7 @@ export const api = {
     fetchJson<PlaygroundStatus>("/api/playground/status", signal),
   playgroundAnalyze: (payload: PlaygroundAnalyzeRequest) =>
     postJson<PlaygroundResult>("/api/playground/analyze", payload),
+  settings: (signal?: AbortSignal) => fetchJson<SettingsData>("/api/settings", signal),
+  saveSettings: (payload: SettingsUpdatePayload) =>
+    postJson<SettingsData>("/api/settings", payload),
 };

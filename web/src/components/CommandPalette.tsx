@@ -6,6 +6,7 @@ import {
   Cpu,
   FileCode2,
   Search,
+  Settings,
   SlidersHorizontal,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -13,7 +14,9 @@ import { cn } from "@/lib/utils";
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  onNavigate: (route: "overview" | "samples" | "failures" | "batches" | "playground") => void;
+  onNavigate: (
+    route: "overview" | "samples" | "failures" | "batches" | "playground" | "settings"
+  ) => void;
   onJumpSample: (jobKey: string) => void;
 }
 
@@ -23,6 +26,7 @@ const NAV_COMMANDS = [
   { id: "failures" as const, label: "Go to Failures", icon: AlertTriangle },
   { id: "batches" as const, label: "Go to Batches & Config", icon: SlidersHorizontal },
   { id: "playground" as const, label: "Go to Playground", icon: Cpu },
+  { id: "settings" as const, label: "Go to Settings", icon: Settings },
 ];
 
 export function CommandPalette({

@@ -1032,6 +1032,137 @@ class PlaygroundRequest(BaseModel):
     llm_base_url: str | None = None
 
 
+_SECRET_ENV_KEYS = (
+    "OPENROUTER_API_KEY",
+    "OPENCODE_API_KEY",
+    "GHIDRA_RE_LLM_API_KEY",
+    "HF_TOKEN",
+)
+
+
+class SettingsUpdateRequest(BaseModel):
+    """Runtime environment & API key updates from the WebUI Settings page."""
+
+    openrouter_api_key: str | None = None
+    opencode_api_key: str | None = None
+    llm_api_key: str | None = None
+    hf_token: str | None = None
+    llm_base_url: str | None = None
+    opencode_zen_base_url: str | None = None
+    min_free_disk_gb: float | None = Field(default=None, ge=1.0, le=500.0)
+    ghidra_timeout_seconds: int | None = Field(default=None, ge=10, le=1800)
+    max_repair_attempts: int | None = Field(default=None, ge=0, le=3)
+
+
+def _mask_secret(value: str) -> str | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= 6:
+        return "•" * len(cleaned)
+    return f"{'•' * 8}{cleaned[-4:]}"
+
+
+def _read_env_file(env_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip()] = v.strip().strip('"').strip("'")
+    return values
+
+
+def _write_env_updates(env_path: Path, updates: dict[str, str | None]) -> bool:
+    try:
+        existing_lines = (
+            env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if env_path.is_file()
+            else []
+        )
+        seen: set[str] = set()
+        new_lines: list[str] = []
+        for raw_line in existing_lines:
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in updates:
+                    seen.add(key)
+                    val = updates[key]
+                    if val is not None and val != "":
+                        new_lines.append(f"{key}={val}")
+                    continue
+            new_lines.append(raw_line)
+        for key, val in updates.items():
+            if key not in seen and val is not None and val != "":
+                new_lines.append(f"{key}={val}")
+        env_path.write_text("\n".join(new_lines).rstrip() + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _collect_settings_snapshot(
+    output_dir: Path,
+    *,
+    playground_enabled: bool,
+    runner_enabled: bool,
+    pipeline_available: bool,
+) -> dict[str, Any]:
+    env_path = Path(".env")
+    file_env = _read_env_file(env_path)
+
+    def _get(name: str, default: str = "") -> str:
+        return os.environ.get(name, file_env.get(name, default))
+
+    secrets: dict[str, Any] = {}
+    for key in _SECRET_ENV_KEYS:
+        val = _get(key)
+        secrets[key] = {"configured": bool(val.strip()), "masked": _mask_secret(val)}
+
+    codex_auth = (Path.home() / ".codex" / "auth.json").is_file()
+    opencode_auth = (Path.home() / ".local" / "share" / "opencode" / "auth.json").is_file()
+
+    tools = {
+        "ghidra": Path(_get("GHIDRA_RE_GHIDRA_INSTALL_DIR", "/opt/ghidra"))
+        .joinpath("support/analyzeHeadless")
+        .is_file(),
+        "opencode": shutil.which("opencode") is not None,
+        "codex": shutil.which("codex") is not None,
+        "clang": shutil.which("clang") is not None,
+        "rustc": shutil.which("rustc") is not None,
+        "zig": shutil.which("zig") is not None,
+    }
+
+    return {
+        "secrets": secrets,
+        "defaults": {
+            "llm_base_url": _get("GHIDRA_RE_LLM_BASE_URL", "http://host.docker.internal:11434/v1"),
+            "opencode_zen_base_url": _get(
+                "GHIDRA_RE_OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1"
+            ),
+            "min_free_disk_gb": float(_get("GHIDRA_RE_MIN_FREE_DISK_GB", "5.0") or "5.0"),
+            "ghidra_timeout_seconds": int(_get("GHIDRA_RE_GHIDRA_TIMEOUT_SECONDS", "180") or "180"),
+            "max_repair_attempts": int(_get("GHIDRA_RE_MAX_REPAIR_ATTEMPTS", "0") or "0"),
+        },
+        "auth_files": {
+            "codex_auth": codex_auth,
+            "opencode_auth": opencode_auth,
+        },
+        "tools": tools,
+        "runtime": {
+            "output_dir": str(output_dir),
+            "env_file_exists": env_path.is_file(),
+            "runner_enabled": runner_enabled and pipeline_available,
+            "playground_enabled": playground_enabled and pipeline_available,
+            "pipeline_available": pipeline_available,
+        },
+    }
+
+
 class BatchConfigRequest(BaseModel):
     """Validated pipeline batch configuration for command rendering and optional execution."""
 
@@ -1448,6 +1579,57 @@ def create_app(
             base_url=base_url,
             refresh=refresh,
         )
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return _collect_settings_snapshot(
+            resolved_output,
+            playground_enabled=playground_enabled,
+            runner_enabled=runner_enabled,
+            pipeline_available=pipeline_available,
+        )
+
+    @app.post("/api/settings")
+    def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
+        updates: dict[str, str | None] = {}
+        mapping: list[tuple[str, str | None]] = [
+            ("OPENROUTER_API_KEY", req.openrouter_api_key),
+            ("OPENCODE_API_KEY", req.opencode_api_key),
+            ("GHIDRA_RE_LLM_API_KEY", req.llm_api_key),
+            ("HF_TOKEN", req.hf_token),
+            ("GHIDRA_RE_LLM_BASE_URL", req.llm_base_url),
+            ("GHIDRA_RE_OPENCODE_ZEN_BASE_URL", req.opencode_zen_base_url),
+        ]
+        for env_key, raw_val in mapping:
+            if raw_val is not None:
+                cleaned = raw_val.strip()
+                updates[env_key] = cleaned
+                if cleaned:
+                    os.environ[env_key] = cleaned
+                else:
+                    os.environ.pop(env_key, None)
+        if req.min_free_disk_gb is not None:
+            val = str(req.min_free_disk_gb)
+            updates["GHIDRA_RE_MIN_FREE_DISK_GB"] = val
+            os.environ["GHIDRA_RE_MIN_FREE_DISK_GB"] = val
+        if req.ghidra_timeout_seconds is not None:
+            val = str(req.ghidra_timeout_seconds)
+            updates["GHIDRA_RE_GHIDRA_TIMEOUT_SECONDS"] = val
+            os.environ["GHIDRA_RE_GHIDRA_TIMEOUT_SECONDS"] = val
+        if req.max_repair_attempts is not None:
+            val = str(req.max_repair_attempts)
+            updates["GHIDRA_RE_MAX_REPAIR_ATTEMPTS"] = val
+            os.environ["GHIDRA_RE_MAX_REPAIR_ATTEMPTS"] = val
+
+        persisted = _write_env_updates(Path(".env"), updates)
+        snapshot = _collect_settings_snapshot(
+            resolved_output,
+            playground_enabled=playground_enabled,
+            runner_enabled=runner_enabled,
+            pipeline_available=pipeline_available,
+        )
+        snapshot["persisted_to_env"] = persisted
+        return snapshot
 
     @app.get("/api/runner/status")
     def runner_status() -> dict[str, Any]:

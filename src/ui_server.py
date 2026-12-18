@@ -1783,7 +1783,8 @@ def create_app(
                                 bin_path,
                                 req.entry_offset,
                                 max_callee_depth=1,
-                                timeout_seconds=180,
+                                timeout_seconds=120,
+                                no_analysis=True,
                                 on_line=_on_line,
                             )
                         finally:
@@ -2174,7 +2175,8 @@ def create_app(
                         bin_path,
                         req.entry_offset,
                         max_callee_depth=1,
-                        timeout_seconds=180,
+                        timeout_seconds=120,
+                        no_analysis=True,
                     )
                 else:
                     decomp = await asyncio.to_thread(

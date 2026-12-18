@@ -132,6 +132,7 @@ class GhidraRunner:
         *,
         max_callee_depth: int | None = None,
         timeout_seconds: int | None = None,
+        no_analysis: bool = False,
         on_line: Callable[[str], None] | None = None,
     ) -> DecompilationResult:
         """Import a stripped binary into a temporary Ghidra project and extract pseudo-C + disasm."""
@@ -177,12 +178,18 @@ class GhidraRunner:
                 f"proj_{run_id}",
                 "-import",
                 str(binary_path),
-                "-analysisTimeoutPerFile",
-                str(analysis_timeout),
+                *(
+                    ["-noanalysis"]
+                    if no_analysis
+                    else [
+                        "-analysisTimeoutPerFile",
+                        str(analysis_timeout),
+                        "-preScript",
+                        "FastPreAnalysis.py",
+                    ]
+                ),
                 "-scriptPath",
                 str(scripts_dir),
-                "-preScript",
-                "FastPreAnalysis.py",
                 "-postScript",
                 "ExportDecomp.py",
                 offset_hex,

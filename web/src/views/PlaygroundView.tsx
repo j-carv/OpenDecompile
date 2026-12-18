@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from "react";
-import { CheckCircle2, Cpu, FileCode2, Loader2, Sparkles, Upload, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import { Brain, Cpu, FileCode2, Loader2, Sparkles, Terminal, Upload, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
@@ -9,14 +9,19 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, type PlaygroundResult, type PlaygroundStatus } from "@/lib/api";
+import {
+  api,
+  type PlaygroundResult,
+  type PlaygroundStatus,
+  type PlaygroundTokens,
+} from "@/lib/api";
 import {
   FALLBACK_PROVIDERS,
   toEffortOptions,
   toProviderOptions,
   useProviderModels,
 } from "@/lib/providers";
-import { cn } from "@/lib/utils";
+import { cn, formatNumber } from "@/lib/utils";
 
 const LANG_OPTIONS: SelectOption[] = [
   { value: "c", label: "C11", mono: true },
@@ -68,20 +73,42 @@ export function PlaygroundView() {
 
   const [running, setRunning] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [stageMessage, setStageMessage] = useState("");
+  const [activePhase, setActivePhase] = useState<"idle" | "ghidra" | "llm" | "done">("idle");
+  const [activeTab, setActiveTab] = useState("pseudo");
+  const [liveThinking, setLiveThinking] = useState("");
+  const [liveOutput, setLiveOutput] = useState("");
+  const [liveTokens, setLiveTokens] = useState<PlaygroundTokens | null>(null);
+  const [liveCost, setLiveCost] = useState<number | null>(null);
+
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PlaygroundResult | null>(null);
 
+  const abortRef = useRef<AbortController | null>(null);
+  const thinkingEndRef = useRef<HTMLDivElement | null>(null);
+  const outputEndRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
-    if (!running) {
-      setElapsedSec(0);
-      return;
-    }
+    if (!running) return;
     const started = Date.now();
+    setElapsedSec(0);
     const timer = window.setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - started) / 1000));
     }, 250);
     return () => window.clearInterval(timer);
   }, [running]);
+
+  useEffect(() => {
+    thinkingEndRef.current?.scrollIntoView({ block: "end" });
+  }, [liveThinking]);
+
+  useEffect(() => {
+    outputEndRef.current?.scrollIntoView({ block: "end" });
+  }, [liveOutput]);
+
+  useEffect(() => {
+    return () => abortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -120,7 +147,7 @@ export function PlaygroundView() {
   function handleBackendChange(next: string) {
     setLlmBackend(next);
     const provider = providers.find((p) => p.id === next);
-    if (provider?.default_model) setLlmModel(provider.default_model);
+    if (provider?.default_model !== undefined) setLlmModel(provider.default_model);
     if (next === "openai_api" && !llmBaseUrl) {
       setLlmBaseUrl("http://host.docker.internal:11434/v1");
     } else if (next !== "openai_api") {
@@ -146,37 +173,86 @@ export function PlaygroundView() {
 
   async function handleAnalyze() {
     if (!file) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setRunning(true);
     setError(null);
+    setResult(null);
+    setLiveThinking("");
+    setLiveOutput("");
+    setLiveTokens(null);
+    setLiveCost(null);
+    setActivePhase("ghidra");
+    setStageMessage(`Uploading ${file.name}...`);
+
     try {
       const content_b64 = await fileToBase64(file);
       const parsedOffset = offsetText.trim().startsWith("0x")
         ? Number.parseInt(offsetText.trim(), 16)
         : Number.parseInt(offsetText.trim() || "0", 10);
-      const res = await api.playgroundAnalyze({
-        filename: file.name,
-        content_b64,
-        entry_offset: Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0,
-        source_lang: lang,
-        arch,
-        opt_level: optLevel,
-        run_llm: runLlm,
-        ...(runLlm
-          ? {
-              llm_backend: llmBackend,
-              reconstructor_model: llmModel.trim() || undefined,
-              reconstructor_reasoning_effort: llmEffort,
-              llm_base_url: llmBaseUrl.trim() || undefined,
+
+      await api.playgroundAnalyzeStream(
+        {
+          filename: file.name,
+          content_b64,
+          entry_offset: Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0,
+          source_lang: lang,
+          arch,
+          opt_level: optLevel,
+          run_llm: runLlm,
+          ...(runLlm
+            ? {
+                llm_backend: llmBackend,
+                reconstructor_model: llmModel.trim() || undefined,
+                reconstructor_reasoning_effort: llmEffort,
+                llm_base_url: llmBaseUrl.trim() || undefined,
+              }
+            : {}),
+        },
+        (ev) => {
+          if (ev.type === "stage") {
+            setActivePhase(ev.stage);
+            setStageMessage(ev.message);
+            if (ev.stage === "llm") setActiveTab("stream");
+          } else if (ev.type === "ghidra_done") {
+            setResult(ev.result);
+            setActiveTab(runLlm ? "stream" : "pseudo");
+          } else if (ev.type === "llm_thinking") {
+            setLiveThinking((prev) => prev + ev.delta);
+          } else if (ev.type === "llm_text") {
+            setLiveOutput((prev) => prev + ev.delta);
+          } else if (ev.type === "llm_tokens") {
+            if (ev.tokens) setLiveTokens(ev.tokens);
+            if (ev.cost !== undefined && ev.cost !== null) setLiveCost(ev.cost);
+          } else if (ev.type === "done") {
+            setResult(ev.result);
+            setActivePhase("done");
+            if (ev.result.reconstructed_code) {
+              setActiveTab("reconstructed");
             }
-          : {}),
-      });
-      setResult(res);
+          } else if (ev.type === "error") {
+            setError(ev.detail);
+          }
+        },
+        controller.signal
+      );
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Analysis failed");
     } finally {
       setRunning(false);
     }
   }
+
+  function handleCancel() {
+    abortRef.current?.abort();
+    setRunning(false);
+    setActivePhase("idle");
+  }
+
+  const showStreamTab = activePhase === "llm" || liveThinking.length > 0 || liveOutput.length > 0;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
@@ -190,7 +266,7 @@ export function PlaygroundView() {
             <div>
               <h1 className="text-sm font-semibold leading-tight text-foreground">Playground</h1>
               <p className="text-[11px] text-subtle-foreground">
-                Static headless decompilation &amp; reconstruction
+                Static headless decompilation &amp; live LLM stream
               </p>
             </div>
           </div>
@@ -230,7 +306,7 @@ export function PlaygroundView() {
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
             className={cn(
-              "group relative flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-all duration-150",
+              "group relative flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-center transition-all duration-150",
               dragging
                 ? "border-primary bg-primary-soft/50"
                 : file
@@ -260,7 +336,7 @@ export function PlaygroundView() {
                 ? `${(file.size / 1024).toFixed(1)} KB · never executed`
                 : ".exe, .dll, .so, .o, ELF (max 10 MB)"}
             </span>
-            {file && (
+            {file && !running && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -344,13 +420,16 @@ export function PlaygroundView() {
             <div className="flex items-center justify-between gap-3 px-3.5 py-3">
               <div className="flex items-center gap-2.5">
                 <Sparkles
-                  className={cn("size-4 shrink-0", runLlm ? "text-primary" : "text-subtle-foreground")}
+                  className={cn(
+                    "size-4 shrink-0",
+                    runLlm ? "text-primary" : "text-subtle-foreground"
+                  )}
                   strokeWidth={1.75}
                 />
                 <div>
                   <div className="text-sm font-medium text-foreground">LLM reconstruction</div>
                   <div className="text-xs text-subtle-foreground">
-                    Generate reasoning trace &amp; clean source
+                    Stream live thinking &amp; clean source
                   </div>
                 </div>
               </div>
@@ -430,31 +509,38 @@ export function PlaygroundView() {
             </div>
           )}
 
-          <Button
-            onClick={() => void handleAnalyze()}
-            disabled={!file || running || status?.enabled === false}
-            className="h-10 w-full"
-          >
-            {running ? (
-              <>
-                <Loader2 className="size-4 animate-spin" strokeWidth={2} />
-                Analyzing ({elapsedSec}s)...
-              </>
-            ) : (
-              <>
-                <Cpu className="size-4" strokeWidth={1.75} />
-                Analyze binary
-              </>
+          <div className="flex gap-2">
+            <Button
+              onClick={() => void handleAnalyze()}
+              disabled={!file || running || status?.enabled === false}
+              className="h-10 flex-1"
+            >
+              {running ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" strokeWidth={2} />
+                  {activePhase === "llm" ? `LLM streaming (${elapsedSec}s)` : `Ghidra (${elapsedSec}s)`}
+                </>
+              ) : (
+                <>
+                  <Cpu className="size-4" strokeWidth={1.75} />
+                  Analyze binary
+                </>
+              )}
+            </Button>
+            {running && (
+              <Button variant="secondary" onClick={handleCancel} className="h-10 px-3">
+                Cancel
+              </Button>
             )}
-          </Button>
+          </div>
         </div>
       </section>
 
-      {/* Right island: Results */}
+      {/* Right island: Results & real-time LLM stream */}
       <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {running ? (
+        {running && !result ? (
           <div className="flex flex-1 flex-col items-center justify-center p-8">
-            <div className="w-full max-w-md space-y-5 rounded-2xl border border-border bg-canvas/55 p-6 shadow-lg">
+            <div className="w-full max-w-md space-y-4 rounded-2xl border border-border bg-canvas/55 p-6 shadow-lg">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <span className="flex size-10 items-center justify-center rounded-xl border border-primary/30 bg-primary-soft text-primary">
@@ -465,7 +551,7 @@ export function PlaygroundView() {
                       {file?.name ?? "binary"}
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      Running static Ghidra analysis{runLlm ? ` + ${llmModel}` : ""}
+                      {stageMessage || "Running Ghidra Headless..."}
                     </div>
                   </div>
                 </div>
@@ -473,65 +559,6 @@ export function PlaygroundView() {
                   {elapsedSec}s
                 </Badge>
               </div>
-
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
-                <div
-                  className="h-full rounded-full bg-primary transition-all duration-300"
-                  style={{
-                    width: `${Math.min(92, Math.max(10, elapsedSec * (runLlm ? 2 : 3)))}%`,
-                  }}
-                />
-              </div>
-
-              <div className="space-y-2.5 text-xs">
-                {[
-                  { label: "Upload & binary format check", activeAt: 0, doneAt: 1 },
-                  { label: "Ghidra Headless import & auto-analysis", activeAt: 1, doneAt: 32 },
-                  {
-                    label: "Decompiling entry function & callees",
-                    activeAt: 32,
-                    doneAt: runLlm ? 45 : 999,
-                  },
-                  ...(runLlm
-                    ? [
-                        {
-                          label: `LLM reconstruction (${llmModel})`,
-                          activeAt: 45,
-                          doneAt: 999,
-                        },
-                      ]
-                    : []),
-                ].map((step) => {
-                  const isDone = elapsedSec >= step.doneAt;
-                  const isActive = !isDone && elapsedSec >= step.activeAt;
-                  return (
-                    <div key={step.label} className="flex items-center gap-2.5">
-                      {isDone ? (
-                        <CheckCircle2 className="size-4 shrink-0 text-success" strokeWidth={2} />
-                      ) : isActive ? (
-                        <Loader2
-                          className="size-4 shrink-0 animate-spin text-primary"
-                          strokeWidth={2}
-                        />
-                      ) : (
-                        <span className="size-4 shrink-0 rounded-full border border-border-strong" />
-                      )}
-                      <span
-                        className={
-                          isDone
-                            ? "text-muted-foreground"
-                            : isActive
-                              ? "font-medium text-foreground"
-                              : "text-subtle-foreground"
-                        }
-                      >
-                        {step.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
               <div className="space-y-2 pt-1">
                 <Skeleton className="h-3.5 w-3/4" />
                 <Skeleton className="h-3.5 w-full" />
@@ -542,12 +569,26 @@ export function PlaygroundView() {
         ) : !result ? (
           <EmptyState
             title="Bring your own binary"
-            description="Drop any .exe, .dll, .so, or .o file on the left to inspect its stripped Ghidra pseudo-C, disassembly, and optional LLM reconstruction."
+            description="Drop any .exe, .dll, .so, or .o file on the left to inspect its stripped Ghidra pseudo-C, disassembly, and live LLM reconstruction."
           />
         ) : (
-          <Tabs defaultValue="pseudo" className="flex min-h-0 flex-1 flex-col">
+          <Tabs
+            value={activeTab}
+            onValueChange={setActiveTab}
+            className="flex min-h-0 flex-1 flex-col"
+          >
             <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
               <TabsList>
+                {showStreamTab && (
+                  <TabsTrigger value="stream">
+                    <span className="inline-flex items-center gap-1.5">
+                      {running && activePhase === "llm" && (
+                        <span className="size-2 animate-pulse rounded-full bg-primary" />
+                      )}
+                      Live LLM
+                    </span>
+                  </TabsTrigger>
+                )}
                 <TabsTrigger value="pseudo">Ghidra pseudo-C</TabsTrigger>
                 <TabsTrigger value="disasm">Disassembly</TabsTrigger>
                 {result.reconstructed_code && (
@@ -561,6 +602,82 @@ export function PlaygroundView() {
                 {result.reconstructor_model ? ` · ${result.reconstructor_model}` : ""}
               </span>
             </header>
+
+            {showStreamTab && (
+              <TabsContent value="stream" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/50 px-4 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    {running && activePhase === "llm" ? (
+                      <Loader2 className="size-3.5 animate-spin text-primary" />
+                    ) : (
+                      <Sparkles className="size-3.5 text-success" />
+                    )}
+                    <span className="font-mono text-foreground">{llmModel}</span>
+                    <span className="text-subtle-foreground">
+                      {running && activePhase === "llm"
+                        ? `streaming (${elapsedSec}s)`
+                        : "stream complete"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
+                    <span>thinking: {formatNumber(liveThinking.length)} chars</span>
+                    <span>output: {formatNumber(liveOutput.length)} chars</span>
+                    {liveTokens?.input != null && <span>in: {formatNumber(liveTokens.input)}</span>}
+                    {liveTokens?.reasoning != null && (
+                      <span>reasoning: {formatNumber(liveTokens.reasoning)}</span>
+                    )}
+                    {liveTokens?.output != null && (
+                      <span>out: {formatNumber(liveTokens.output)}</span>
+                    )}
+                    {liveCost != null && <span>cost: ${liveCost.toFixed(4)}</span>}
+                  </div>
+                </div>
+
+                <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border xl:grid-cols-2 xl:divide-x xl:divide-y-0">
+                  {/* Live Thinking / Reasoning pane */}
+                  <div className="flex min-h-0 flex-col overflow-hidden">
+                    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-surface/40 px-3.5 text-xs font-medium text-muted-foreground">
+                      <Brain className="size-3.5 text-primary" />
+                      <span>Model Thinking (live stream)</span>
+                    </div>
+                    <div className="code-scroll min-h-0 flex-1 overflow-y-auto bg-canvas/55 p-4 text-[13px] leading-[1.65] text-secondary-foreground whitespace-pre-wrap">
+                      {liveThinking ? (
+                        <>
+                          {liveThinking}
+                          <div ref={thinkingEndRef} />
+                        </>
+                      ) : (
+                        <span className="text-subtle-foreground">
+                          {running
+                            ? "Waiting for reasoning tokens from model (some models emit reasoning inside JSON `reasoning_trace` in the output stream)..."
+                            : "No separate reasoning tokens emitted by this model."}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Live Output tokens pane */}
+                  <div className="flex min-h-0 flex-col overflow-hidden">
+                    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-surface/40 px-3.5 text-xs font-medium text-muted-foreground">
+                      <Terminal className="size-3.5 text-success" />
+                      <span>Generated Output (live stream)</span>
+                    </div>
+                    <div className="code-scroll min-h-0 flex-1 overflow-y-auto bg-canvas/55 p-4 font-mono text-[12.5px] leading-[1.6] text-foreground whitespace-pre-wrap break-words">
+                      {liveOutput ? (
+                        <>
+                          {liveOutput}
+                          <div ref={outputEndRef} />
+                        </>
+                      ) : (
+                        <span className="font-sans text-subtle-foreground">
+                          {running ? "Waiting for output tokens..." : "No output recorded."}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </TabsContent>
+            )}
 
             <TabsContent value="pseudo" className="flex min-h-0 flex-1 flex-col">
               <CodeBlock label="Decompiled pseudo-C" code={result.decompiled_c} language="c" />

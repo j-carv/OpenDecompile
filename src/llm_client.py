@@ -264,21 +264,29 @@ class AsyncLLMClient:
                         cooldown = min(base_wait + random.uniform(0.0, 10.0), 600.0)
                         await asyncio.sleep(cooldown)
                         continue
+                    err_detail = (stderr_text.strip() or stdout_text.strip())[-500:]
                     raise LLMClientError(
-                        f"opencode run failed (exit {proc.returncode}): {stderr_text[-500:]}"
+                        f"opencode run failed (exit {proc.returncode}): {err_detail}"
                     )
 
                 raw_content = extract_opencode_json_text(stdout_text)
                 parsed_dict = extract_json_object(raw_content)
                 return response_model.model_validate(parsed_dict)
             except (TimeoutError, OSError, LLMClientError, ValidationError) as exc:
-                last_error = exc
+                last_error = (
+                    LLMClientError(
+                        f"opencode run timed out after {self.config.llm_timeout_seconds}s"
+                    )
+                    if isinstance(exc, TimeoutError)
+                    else exc
+                )
                 normal_attempt += 1
                 if normal_attempt < self.config.llm_max_retries:
                     await asyncio.sleep(min(2.0 ** (normal_attempt - 1), 16.0))
 
+        err_msg = str(last_error) or type(last_error).__name__
         raise LLMClientError(
-            f"OpenCode CLI call failed after {self.config.llm_max_retries} attempts: {last_error}"
+            f"OpenCode CLI call failed after {self.config.llm_max_retries} attempts: {err_msg}"
         ) from last_error
 
     async def _complete_via_codex_cli(

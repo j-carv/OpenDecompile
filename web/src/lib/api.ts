@@ -316,6 +316,23 @@ export interface SettingsUpdatePayload {
   max_repair_attempts?: number;
 }
 
+export interface PlaygroundTokens {
+  input?: number | null;
+  output?: number | null;
+  reasoning?: number | null;
+  total?: number | null;
+}
+
+export type PlaygroundStreamEvent =
+  | { type: "stage"; stage: "ghidra" | "llm"; message: string }
+  | { type: "ghidra_done"; result: PlaygroundResult }
+  | { type: "llm_event"; event: string; detail?: string }
+  | { type: "llm_thinking"; delta: string }
+  | { type: "llm_text"; delta: string }
+  | { type: "llm_tokens"; tokens?: PlaygroundTokens | null; cost?: number | null; reason?: string | null }
+  | { type: "done"; result: PlaygroundResult }
+  | { type: "error"; detail: string };
+
 async function postJson<T>(url: string, payload?: unknown): Promise<T> {
   const res = await fetch(url, {
     method: "POST",
@@ -368,6 +385,55 @@ export const api = {
     fetchJson<PlaygroundStatus>("/api/playground/status", signal),
   playgroundAnalyze: (payload: PlaygroundAnalyzeRequest) =>
     postJson<PlaygroundResult>("/api/playground/analyze", payload),
+  playgroundAnalyzeStream: async (
+    payload: PlaygroundAnalyzeRequest,
+    onEvent: (event: PlaygroundStreamEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const res = await fetch("/api/playground/analyze/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        if (body.detail) detail = body.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error("Streaming response body is unavailable.");
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        try {
+          onEvent(JSON.parse(line) as PlaygroundStreamEvent);
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+    if (buffer.trim()) {
+      try {
+        onEvent(JSON.parse(buffer.trim()) as PlaygroundStreamEvent);
+      } catch {
+        // ignore trailing partial line
+      }
+    }
+  },
   settings: (signal?: AbortSignal) => fetchJson<SettingsData>("/api/settings", signal),
   saveSettings: (payload: SettingsUpdatePayload) =>
     postJson<SettingsData>("/api/settings", payload),

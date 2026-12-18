@@ -1705,6 +1705,395 @@ def create_app(
             "efforts": list(SUPPORTED_EFFORTS),
         }
 
+    @app.post("/api/playground/analyze/stream")
+    async def playground_analyze_stream(req: PlaygroundRequest) -> StreamingResponse:
+        if not playground_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail="Playground is disabled. Start ui_server with --enable-playground or OPENDECOMPILE_ENABLE_PLAYGROUND=1.",
+            )
+        if not pipeline_available:
+            raise HTTPException(
+                status_code=400,
+                detail="Pipeline runtime is not installed in the lightweight UI image. Run the UI inside ghidra-re-dataset to use Playground.",
+            )
+        try:
+            raw_bytes = base64.b64decode(req.content_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded binary is empty.")
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
+
+        from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
+        from src.decompiler_backends import create_decompiler
+        from src.generator import strip_markdown_code_fences
+        from src.ghidra_runner import GhidraError, GhidraRunner
+        from src.llm_client import build_strict_json_schema, extract_json_object
+        from src.reconstructor import CodeReconstructor, ReconstructionResult
+
+        overrides: dict[str, Any] = {}
+        if req.llm_backend:
+            if req.llm_backend not in _VALID_BACKENDS:
+                raise HTTPException(
+                    status_code=400, detail=f"Unsupported backend: {req.llm_backend}"
+                )
+            overrides["llm_backend"] = LLMBackend(req.llm_backend)
+        if req.reconstructor_model and req.reconstructor_model.strip():
+            overrides["reconstructor_model"] = req.reconstructor_model.strip()
+        if req.reconstructor_reasoning_effort:
+            if req.reconstructor_reasoning_effort not in SUPPORTED_EFFORTS:
+                raise HTTPException(status_code=400, detail="Invalid reasoning effort.")
+            overrides["reconstructor_reasoning_effort"] = req.reconstructor_reasoning_effort
+        if req.llm_base_url and req.llm_base_url.strip():
+            overrides["llm_base_url"] = req.llm_base_url.strip()
+
+        cfg = PipelineConfig(**overrides)
+        fmt = _detect_binary_format(raw_bytes)
+        safe_name = Path(req.filename).name or "sample.bin"
+
+        def _ndjson(obj: dict[str, Any]) -> str:
+            return json.dumps(obj, ensure_ascii=False) + "\n"
+
+        async def _stream() -> AsyncIterator[str]:
+            yield _ndjson(
+                {
+                    "type": "stage",
+                    "stage": "ghidra",
+                    "message": f"Importing {safe_name} ({fmt}) into Ghidra Headless...",
+                }
+            )
+            with tempfile.TemporaryDirectory(prefix="od_play_") as tmp_str:
+                bin_path = Path(tmp_str) / safe_name
+                bin_path.write_bytes(raw_bytes)
+                decompiler = create_decompiler(cfg)
+                try:
+                    if isinstance(decompiler, GhidraRunner):
+                        decomp = await asyncio.to_thread(
+                            decompiler.decompile_function,
+                            bin_path,
+                            req.entry_offset,
+                            max_callee_depth=1,
+                            timeout_seconds=120,
+                        )
+                    else:
+                        decomp = await asyncio.to_thread(
+                            decompiler.decompile_function,
+                            bin_path,
+                            req.entry_offset,
+                        )
+                except (GhidraError, RuntimeError) as exc:
+                    yield _ndjson({"type": "error", "detail": str(exc)})
+                    return
+
+            result: dict[str, Any] = {
+                "filename": safe_name,
+                "format": fmt,
+                "size_bytes": len(raw_bytes),
+                "entry_address": decomp.entry_address,
+                "decompiled_c": decomp.decompiled_c,
+                "disassembly": decomp.disassembly,
+                "elapsed_seconds": round(decomp.elapsed_seconds, 2),
+                "reasoning_trace": None,
+                "reconstructed_code": None,
+                "llm_backend": str(cfg.llm_backend) if req.run_llm else None,
+                "reconstructor_model": cfg.reconstructor_model if req.run_llm else None,
+            }
+            yield _ndjson({"type": "ghidra_done", "result": result})
+
+            if not req.run_llm:
+                yield _ndjson({"type": "done", "result": result})
+                return
+
+            yield _ndjson(
+                {
+                    "type": "stage",
+                    "stage": "llm",
+                    "message": f"Running {cfg.llm_backend} · {cfg.reconstructor_model}...",
+                }
+            )
+
+            try:
+                reconstructor = CodeReconstructor(None, cfg)  # type: ignore[arg-type]
+                system_prompt, user_prompt = reconstructor.build_prompts(
+                    decomp,
+                    source_lang=SourceLang(req.source_lang),
+                    arch=Architecture(req.arch),
+                    opt_level=OptLevel(req.opt_level),
+                )
+            except (ValueError, RuntimeError) as exc:
+                yield _ndjson({"type": "error", "detail": str(exc)})
+                return
+
+            thinking_chunks: list[str] = []
+            text_chunks: list[str] = []
+
+            try:
+                if cfg.llm_backend == LLMBackend.OPENCODE_CLI:
+                    oc_bin = shutil.which(cfg.opencode_cli_bin) or cfg.opencode_cli_bin
+                    if shutil.which(oc_bin) is None and not Path(oc_bin).is_file():
+                        yield _ndjson(
+                            {
+                                "type": "error",
+                                "detail": f"OpenCode CLI '{cfg.opencode_cli_bin}' not found.",
+                            }
+                        )
+                        return
+                    schema_json = json.dumps(
+                        build_strict_json_schema(ReconstructionResult), indent=2
+                    )
+                    combined_prompt = (
+                        f"SYSTEM INSTRUCTIONS:\n{system_prompt}\n\n"
+                        f"USER TASK:\n{user_prompt}\n\n"
+                        f"REQUIRED JSON SCHEMA:\n```json\n{schema_json}\n```\n\n"
+                        "IMPORTANT: Do NOT call any tools, run shell commands, or read/write files. "
+                        "Respond ONLY with a single raw JSON object matching the required schema."
+                    )
+                    env = os.environ.copy()
+                    api_key = cfg.opencode_api_key or os.environ.get("OPENCODE_API_KEY", "")
+                    if api_key:
+                        env["OPENCODE_API_KEY"] = api_key
+
+                    proc = await asyncio.create_subprocess_exec(
+                        oc_bin,
+                        "run",
+                        "--model",
+                        cfg.reconstructor_model,
+                        "--format",
+                        "json",
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                    assert (
+                        proc.stdin is not None
+                        and proc.stdout is not None
+                        and proc.stderr is not None
+                    )
+                    proc.stdin.write(combined_prompt.encode("utf-8"))
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+
+                    while True:
+                        raw_line = await proc.stdout.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_type = str(ev.get("type") or "")
+                        if ev_type == "step_start":
+                            yield _ndjson({"type": "llm_event", "event": "step_start"})
+                        elif ev_type == "error":
+                            err_obj = ev.get("error")
+                            msg = (
+                                err_obj.get("data", {}).get("message")
+                                if isinstance(err_obj, dict)
+                                and isinstance(err_obj.get("data"), dict)
+                                else str(err_obj or ev)
+                            )
+                            yield _ndjson({"type": "error", "detail": f"OpenCode error: {msg}"})
+                            proc.kill()
+                            return
+                        elif ev_type == "step_finish":
+                            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+                            yield _ndjson(
+                                {
+                                    "type": "llm_tokens",
+                                    "tokens": part.get("tokens"),
+                                    "cost": part.get("cost"),
+                                    "reason": part.get("reason"),
+                                }
+                            )
+                        else:
+                            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+                            ptype = str(part.get("type") or ev_type)
+                            if ptype == "reasoning":
+                                delta = str(part.get("text") or ev.get("text") or "")
+                                if delta:
+                                    thinking_chunks.append(delta)
+                                    yield _ndjson({"type": "llm_thinking", "delta": delta})
+                            elif ptype == "text":
+                                delta = str(part.get("text") or ev.get("text") or "")
+                                if delta:
+                                    text_chunks.append(delta)
+                                    yield _ndjson({"type": "llm_text", "delta": delta})
+
+                    rc = await proc.wait()
+                    if rc != 0:
+                        err_b = await proc.stderr.read()
+                        err_txt = err_b.decode("utf-8", errors="replace").strip()[-500:]
+                        yield _ndjson(
+                            {
+                                "type": "error",
+                                "detail": f"opencode run failed (exit {rc}): {err_txt or 'unknown error'}",
+                            }
+                        )
+                        return
+
+                elif cfg.llm_backend in (
+                    LLMBackend.OPENAI_API,
+                    LLMBackend.OPENROUTER,
+                    LLMBackend.OPENCODE_ZEN,
+                ):
+                    import httpx
+
+                    if cfg.llm_backend == LLMBackend.OPENROUTER:
+                        base_url = cfg.openrouter_base_url.rstrip("/")
+                        api_key = cfg.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "")
+                        extra_headers = {
+                            "HTTP-Referer": cfg.openrouter_site_url,
+                            "X-Title": cfg.openrouter_app_name,
+                        }
+                    elif cfg.llm_backend == LLMBackend.OPENCODE_ZEN:
+                        base_url = cfg.opencode_zen_base_url.rstrip("/")
+                        api_key = cfg.opencode_api_key or os.environ.get("OPENCODE_API_KEY", "")
+                        extra_headers = {}
+                    else:
+                        base_url = cfg.llm_base_url.rstrip("/")
+                        api_key = cfg.llm_api_key or os.environ.get("GHIDRA_RE_LLM_API_KEY", "")
+                        extra_headers = {}
+
+                    headers = {"Content-Type": "application/json", **extra_headers}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+
+                    body: dict[str, Any] = {
+                        "model": cfg.reconstructor_model,
+                        "temperature": 0.2,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"{user_prompt}\n\n"
+                                    "Reply with a single JSON object containing "
+                                    "`reasoning_trace` (string) and `reconstructed_code` (string)."
+                                ),
+                            },
+                        ],
+                    }
+                    if cfg.reconstructor_reasoning_effort != "none":
+                        body["reasoning_effort"] = cfg.reconstructor_reasoning_effort
+
+                    async with (
+                        httpx.AsyncClient(timeout=cfg.llm_timeout_seconds) as client,
+                        client.stream(
+                            "POST", f"{base_url}/chat/completions", headers=headers, json=body
+                        ) as resp,
+                    ):
+                        if resp.status_code >= 400:
+                            err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                            yield _ndjson(
+                                {
+                                    "type": "error",
+                                    "detail": f"HTTP {resp.status_code}: {err_body}",
+                                }
+                            )
+                            return
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+                            usage = chunk.get("usage")
+                            if isinstance(usage, dict):
+                                yield _ndjson(
+                                    {
+                                        "type": "llm_tokens",
+                                        "tokens": {
+                                            "input": usage.get("prompt_tokens"),
+                                            "output": usage.get("completion_tokens"),
+                                            "total": usage.get("total_tokens"),
+                                        },
+                                    }
+                                )
+                            choices = chunk.get("choices") or []
+                            if not choices or not isinstance(choices[0], dict):
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            if not isinstance(delta, dict):
+                                continue
+                            r_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(r_delta, str) and r_delta:
+                                thinking_chunks.append(r_delta)
+                                yield _ndjson({"type": "llm_thinking", "delta": r_delta})
+                            c_delta = delta.get("content")
+                            if isinstance(c_delta, str) and c_delta:
+                                text_chunks.append(c_delta)
+                                yield _ndjson({"type": "llm_text", "delta": c_delta})
+
+                else:
+                    # Fallback for codex_cli or other backends: run non-streaming reconstruct
+                    from src.llm_client import AsyncLLMClient, LLMClientError
+
+                    try:
+                        async with AsyncLLMClient(cfg) as llm_client:
+                            recon_client = CodeReconstructor(llm_client, cfg)
+                            recon = await recon_client.reconstruct(
+                                decomp,
+                                source_lang=SourceLang(req.source_lang),
+                                arch=Architecture(req.arch),
+                                opt_level=OptLevel(req.opt_level),
+                            )
+                        result["reasoning_trace"] = recon.reasoning_trace
+                        result["reconstructed_code"] = recon.reconstructed_code
+                        yield _ndjson({"type": "done", "result": result})
+                        return
+                    except (LLMClientError, ValueError, RuntimeError) as exc:
+                        yield _ndjson(
+                            {"type": "error", "detail": f"LLM reconstruction failed: {exc}"}
+                        )
+                        return
+
+                raw_text = "".join(text_chunks).strip()
+                raw_thinking = "".join(thinking_chunks).strip()
+                if not raw_text:
+                    yield _ndjson({"type": "error", "detail": "LLM returned empty output."})
+                    return
+
+                try:
+                    parsed = extract_json_object(raw_text)
+                    trace = str(parsed.get("reasoning_trace") or raw_thinking or "").strip()
+                    code = strip_markdown_code_fences(
+                        str(parsed.get("reconstructed_code") or raw_text)
+                    )
+                except ValueError:
+                    trace = raw_thinking
+                    code = strip_markdown_code_fences(raw_text)
+
+                result["reasoning_trace"] = trace or raw_thinking or None
+                result["reconstructed_code"] = code or None
+                yield _ndjson({"type": "done", "result": result})
+            except Exception as exc:
+                yield _ndjson(
+                    {"type": "error", "detail": f"LLM stream failed: {exc or type(exc).__name__}"}
+                )
+
+        return StreamingResponse(
+            _stream(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/api/playground/analyze")
     async def playground_analyze(req: PlaygroundRequest) -> dict[str, Any]:
         if not playground_enabled:

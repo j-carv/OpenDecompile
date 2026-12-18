@@ -53,18 +53,17 @@ class CodeReconstructor:
         prompt_path = self.config.prompts_dir / "reconstruct.md"
         self._prompt_template = prompt_path.read_text(encoding="utf-8")
 
-    async def reconstruct(
+    def build_prompts(
         self,
         decomp: DecompilationResult,
         *,
         source_lang: SourceLang,
         arch: Architecture,
         opt_level: OptLevel,
-        temperature: float = 0.2,
         repair_feedback: str | None = None,
         previous_code: str | None = None,
-    ) -> ReconstructionResult:
-        """Produce a technical reasoning trace and clean source code from stripped Ghidra output."""
+    ) -> tuple[str, str]:
+        """Return (system_prompt, user_prompt) for reconstruction without source leakage."""
         abi_sig, lang_label = _ABI_MAP[source_lang]
 
         user_prompt = (
@@ -86,14 +85,37 @@ class CodeReconstructor:
                 f"{prev_block}\n\n"
                 "Fix the bug while preserving the exact ABI and bit-for-bit behavior."
             )
+        system_prompt = (
+            "You are an expert reverse engineer. Reconstruct clean, memory-safe, "
+            "bit-for-bit equivalent source code strictly from the provided Ghidra output. "
+            "Always reply with a single valid JSON object."
+        )
+        return system_prompt, user_prompt
+
+    async def reconstruct(
+        self,
+        decomp: DecompilationResult,
+        *,
+        source_lang: SourceLang,
+        arch: Architecture,
+        opt_level: OptLevel,
+        temperature: float = 0.2,
+        repair_feedback: str | None = None,
+        previous_code: str | None = None,
+    ) -> ReconstructionResult:
+        """Produce a technical reasoning trace and clean source code from stripped Ghidra output."""
+        system_prompt, user_prompt = self.build_prompts(
+            decomp,
+            source_lang=source_lang,
+            arch=arch,
+            opt_level=opt_level,
+            repair_feedback=repair_feedback,
+            previous_code=previous_code,
+        )
 
         raw = await self.llm_client.complete_json(
             model=self.config.reconstructor_model,
-            system_prompt=(
-                "You are an expert reverse engineer. Reconstruct clean, memory-safe, "
-                "bit-for-bit equivalent source code strictly from the provided Ghidra output. "
-                "Always reply with a single valid JSON object."
-            ),
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             response_model=ReconstructionResult,
             temperature=temperature,

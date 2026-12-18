@@ -26,7 +26,12 @@ import {
   type RenderedBatchConfig,
   type RunnerStatus,
 } from "@/lib/api";
-import { FALLBACK_PROVIDERS, toEffortOptions, toProviderOptions } from "@/lib/providers";
+import {
+  FALLBACK_PROVIDERS,
+  toEffortOptions,
+  toProviderOptions,
+  useProviderModels,
+} from "@/lib/providers";
 import { cn, formatNumber } from "@/lib/utils";
 
 const ALL_LANGS = ["c", "cpp", "rust", "zig"];
@@ -247,6 +252,12 @@ export function BatchView() {
     () => providers.find((p) => p.id === config.llm_backend) ?? providers[0],
     [providers, config.llm_backend]
   );
+  const {
+    models: liveModels,
+    loading: modelsLoading,
+    error: modelsError,
+    refresh: refreshModels,
+  } = useProviderModels(config.llm_backend, config.llm_base_url, true);
   const effortOptions = useMemo(
     () => toEffortOptions(status?.options.efforts ?? ALL_EFFORTS),
     [status?.options.efforts]
@@ -465,7 +476,10 @@ export function BatchView() {
                 <ModelSelect
                   value={config.generator_model}
                   onValueChange={(val) => update("generator_model", val)}
-                  models={currentProvider?.models ?? []}
+                  models={liveModels}
+                  loading={modelsLoading}
+                  error={modelsError}
+                  onRefresh={refreshModels}
                   providerLabel={currentProvider?.label}
                   ariaLabel="Generator model"
                 />
@@ -493,7 +507,10 @@ export function BatchView() {
                 <ModelSelect
                   value={config.reconstructor_model}
                   onValueChange={(val) => update("reconstructor_model", val)}
-                  models={currentProvider?.models ?? []}
+                  models={liveModels}
+                  loading={modelsLoading}
+                  error={modelsError}
+                  onRefresh={refreshModels}
                   providerLabel={currentProvider?.label}
                   ariaLabel="Reconstructor model"
                 />

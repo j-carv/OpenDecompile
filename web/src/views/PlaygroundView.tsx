@@ -10,7 +10,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type PlaygroundResult, type PlaygroundStatus } from "@/lib/api";
-import { FALLBACK_PROVIDERS, toEffortOptions, toProviderOptions } from "@/lib/providers";
+import {
+  FALLBACK_PROVIDERS,
+  toEffortOptions,
+  toProviderOptions,
+  useProviderModels,
+} from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
 const LANG_OPTIONS: SelectOption[] = [
@@ -101,6 +106,12 @@ export function PlaygroundView() {
     () => providers.find((p) => p.id === llmBackend) ?? providers[0],
     [providers, llmBackend]
   );
+  const {
+    models: liveModels,
+    loading: modelsLoading,
+    error: modelsError,
+    refresh: refreshModels,
+  } = useProviderModels(llmBackend, llmBaseUrl, runLlm);
   const effortOptions = useMemo(
     () => toEffortOptions(status?.efforts ?? []),
     [status?.efforts]
@@ -373,7 +384,10 @@ export function PlaygroundView() {
                   <ModelSelect
                     value={llmModel}
                     onValueChange={setLlmModel}
-                    models={currentProvider?.models ?? []}
+                    models={liveModels}
+                    loading={modelsLoading}
+                    error={modelsError}
+                    onRefresh={refreshModels}
                     providerLabel={currentProvider?.label}
                     ariaLabel="Reconstruction model"
                   />

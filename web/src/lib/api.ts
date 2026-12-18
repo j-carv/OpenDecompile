@@ -166,7 +166,14 @@ export interface ProviderInfo {
   label: string;
   description: string;
   default_model: string;
+  models?: string[];
+}
+
+export interface ProviderModelsResponse {
+  backend: string;
   models: string[];
+  source: string;
+  error: string | null;
 }
 
 export interface BatchConfig {
@@ -297,6 +304,20 @@ export const api = {
     fetchJson<PaginatedResponse<FailureItem>>(`/api/failures${buildParams(query)}`, signal),
   groupedFailures: (query: ListQuery, signal?: AbortSignal) =>
     fetchJson<GroupedFailuresResponse>(`/api/failures/grouped${buildParams(query)}`, signal),
+  providerModels: (
+    backend: string,
+    opts?: { baseUrl?: string; refresh?: boolean },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.baseUrl) params.set("base_url", opts.baseUrl);
+    if (opts?.refresh) params.set("refresh", "true");
+    const qs = params.toString();
+    return fetchJson<ProviderModelsResponse>(
+      `/api/providers/${encodeURIComponent(backend)}/models${qs ? `?${qs}` : ""}`,
+      signal
+    );
+  },
   runnerStatus: (signal?: AbortSignal) => fetchJson<RunnerStatus>("/api/runner/status", signal),
   runnerRender: (payload: BatchConfig) =>
     postJson<RenderedBatchConfig>("/api/runner/render", payload),

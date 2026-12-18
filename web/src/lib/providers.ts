@@ -1,5 +1,6 @@
+import { useCallback, useEffect, useState } from "react";
 import type { SelectOption } from "@/components/ui/dropdown";
-import type { ProviderInfo } from "@/lib/api";
+import { api, type ProviderInfo } from "@/lib/api";
 
 export const FALLBACK_PROVIDERS: ProviderInfo[] = [
   {
@@ -7,66 +8,30 @@ export const FALLBACK_PROVIDERS: ProviderInfo[] = [
     label: "OpenCode CLI",
     description: "Headless opencode run (free-tier opencode/* and OpenCode Go models).",
     default_model: "opencode/deepseek-v4.1-flash-free",
-    models: [
-      "opencode/deepseek-v4.1-flash-free",
-      "opencode/big-pickle",
-      "opencode/nemotron-3.5-lightning-free",
-      "opencode/nemotron-3.5-super-vl-free",
-      "opencode/mimo-v2.6-flash-free",
-      "opencode/flint-v1.1-free",
-      "opencode/hy4-flash-free",
-      "opencode/iceman-free",
-      "opencode/muse-ember-1.1-free",
-      "opencode/subq-savant-1.4-free",
-      "opencode-go/qwen4-max",
-      "opencode-go/deepseek-v4-pro",
-      "opencode-go/gpt-6-luna",
-      "opencode-go/claude-haiku-5-5",
-      "opencode-go/gemini-4-argon",
-    ],
   },
   {
     id: "opencode_zen",
     label: "OpenCode Zen API",
     description: "OpenAI-compatible endpoint at opencode.ai/zen/v1 (OPENCODE_API_KEY).",
-    default_model: "qwen3-coder",
-    models: ["qwen3-coder", "gpt-5-nano", "claude-sonnet-4", "deepseek-r1"],
+    default_model: "deepseek-v4.1-flash-free",
   },
   {
     id: "openrouter",
     label: "OpenRouter",
     description: "Unified API across frontier & open-weight models (OPENROUTER_API_KEY).",
     default_model: "qwen/qwen3-coder",
-    models: [
-      "qwen/qwen3-coder",
-      "deepseek/deepseek-r1",
-      "deepseek/deepseek-chat-v3-0324",
-      "openai/gpt-4.1-mini",
-      "anthropic/claude-sonnet-4",
-      "google/gemini-2.5-flash",
-      "google/gemini-2.5-pro",
-    ],
   },
   {
     id: "codex_cli",
     label: "Codex CLI",
     description: "Headless codex exec using an authenticated ChatGPT/Codex session.",
     default_model: "gpt-6-luna",
-    models: ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.3-astra", "o4-mini"],
   },
   {
     id: "openai_api",
     label: "OpenAI-Compatible / Ollama",
     description: "Any OpenAI-compatible HTTP endpoint (including local Ollama).",
-    default_model: "qwen2.5-coder:14b",
-    models: [
-      "qwen2.5-coder:14b",
-      "qwen2.5-coder:32b",
-      "qwen2.5-coder:7b",
-      "deepseek-r1:14b",
-      "gpt-4.1-mini",
-      "gpt-4.1",
-    ],
+    default_model: "",
   },
 ];
 
@@ -105,4 +70,57 @@ export function toEffortOptions(efforts: string[]): SelectOption[] {
     description: EFFORT_META[ef]?.description,
     mono: true,
   }));
+}
+
+export function useProviderModels(backend: string, baseUrl: string, enabled = true) {
+  const [models, setModels] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [forceRefresh, setForceRefresh] = useState(false);
+
+  const refresh = useCallback(() => {
+    setForceRefresh(true);
+    setReloadTick((t) => t + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || !backend) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(
+      () => {
+        setLoading(true);
+        api
+          .providerModels(
+            backend,
+            {
+              baseUrl: backend === "openai_api" ? baseUrl : undefined,
+              refresh: forceRefresh,
+            },
+            controller.signal
+          )
+          .then((res) => {
+            setModels(res.models);
+            setError(res.error);
+          })
+          .catch((err: unknown) => {
+            if (err instanceof DOMException && err.name === "AbortError") return;
+            setModels([]);
+            setError(err instanceof Error ? err.message : "Failed to fetch models");
+          })
+          .finally(() => {
+            setLoading(false);
+            setForceRefresh(false);
+          });
+      },
+      backend === "openai_api" ? 250 : 0
+    );
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [backend, baseUrl, enabled, reloadTick, forceRefresh]);
+
+  return { models, loading, error, refresh };
 }

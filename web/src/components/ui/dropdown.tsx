@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Plus, Search, Sparkles } from "lucide-react";
+import { Check, ChevronDown, Loader2, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export interface SelectOption {
@@ -303,6 +303,9 @@ export interface ModelSelectProps {
   ariaLabel?: string;
   className?: string;
   providerLabel?: string;
+  loading?: boolean;
+  error?: string | null;
+  onRefresh?: () => void;
 }
 
 export function ModelSelect({
@@ -313,6 +316,9 @@ export function ModelSelect({
   ariaLabel = "Select model",
   className,
   providerLabel,
+  loading = false,
+  error = null,
+  onRefresh,
 }: ModelSelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -336,7 +342,7 @@ export function ModelSelect({
   const showCustomOption = Boolean(trimmed && !exactMatch);
   const totalCount = filtered.length + (showCustomOption ? 1 : 0);
 
-  const isCustomCurrent = Boolean(value && !models.includes(value));
+  const isCustomCurrent = Boolean(value && models.length > 0 && !models.includes(value));
   const currentBadge = value ? (isCustomCurrent ? "custom" : inferModelBadge(value)) : undefined;
 
   useEffect(() => {
@@ -407,11 +413,17 @@ export function ModelSelect({
         )}
       >
         <span className="flex min-w-0 flex-1 items-center gap-2 truncate">
-          <Sparkles className="size-3.5 shrink-0 text-primary/80" strokeWidth={1.75} />
+          {loading ? (
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" strokeWidth={2} />
+          ) : (
+            <Sparkles className="size-3.5 shrink-0 text-primary/80" strokeWidth={1.75} />
+          )}
           {value ? (
             <span className="truncate font-mono text-[13px] text-foreground">{value}</span>
           ) : (
-            <span className="truncate text-sm text-subtle-foreground">{placeholder}</span>
+            <span className="truncate text-sm text-subtle-foreground">
+              {loading ? "Loading live models..." : placeholder}
+            </span>
           )}
           {currentBadge && (
             <span
@@ -463,12 +475,35 @@ export function ModelSelect({
                 placeholder="Search or type custom model ID..."
                 className="w-full bg-transparent text-xs text-foreground placeholder:text-subtle-foreground focus:outline-none"
               />
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRefresh();
+                  }}
+                  title="Refresh live models"
+                  aria-label="Refresh live models"
+                  className="rounded p-1 text-subtle-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                >
+                  <RefreshCw className={cn("size-3.5", loading && "animate-spin text-primary")} />
+                </button>
+              )}
             </div>
 
             <div className="code-scroll max-h-[260px] overflow-y-auto p-1.5">
-              {providerLabel && filtered.length > 0 && (
-                <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
-                  {providerLabel} models
+              {providerLabel && (
+                <div className="flex items-center justify-between px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-subtle-foreground">
+                  <span>{providerLabel}</span>
+                  <span>
+                    {loading ? "fetching..." : `${models.length} live`}
+                  </span>
+                </div>
+              )}
+
+              {error && models.length === 0 && (
+                <div className="mx-1.5 mb-1.5 rounded-lg border border-border bg-canvas/50 px-2.5 py-2 text-xs text-muted-foreground">
+                  {error}
                 </div>
               )}
 

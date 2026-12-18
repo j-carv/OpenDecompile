@@ -24,6 +24,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -83,80 +85,175 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "label": "OpenCode CLI",
         "description": "Headless opencode run (free-tier opencode/* and OpenCode Go models).",
         "default_model": "opencode/deepseek-v4.1-flash-free",
-        "models": [
-            "opencode/deepseek-v4.1-flash-free",
-            "opencode/big-pickle",
-            "opencode/nemotron-3.5-lightning-free",
-            "opencode/nemotron-3.5-super-vl-free",
-            "opencode/mimo-v2.6-flash-free",
-            "opencode/flint-v1.1-free",
-            "opencode/hy4-flash-free",
-            "opencode/iceman-free",
-            "opencode/muse-ember-1.1-free",
-            "opencode/subq-savant-1.4-free",
-            "opencode-go/qwen4-max",
-            "opencode-go/deepseek-v4-pro",
-            "opencode-go/gpt-6-luna",
-            "opencode-go/claude-haiku-5-5",
-            "opencode-go/gemini-4-argon",
-        ],
     },
     {
         "id": "opencode_zen",
         "label": "OpenCode Zen API",
         "description": "OpenAI-compatible endpoint at opencode.ai/zen/v1 (OPENCODE_API_KEY).",
-        "default_model": "qwen3-coder",
-        "models": [
-            "qwen3-coder",
-            "gpt-5-nano",
-            "claude-sonnet-4",
-            "deepseek-r1",
-        ],
+        "default_model": "deepseek-v4.1-flash-free",
     },
     {
         "id": "openrouter",
         "label": "OpenRouter",
         "description": "Unified API across frontier & open-weight models (OPENROUTER_API_KEY).",
         "default_model": "qwen/qwen3-coder",
-        "models": [
-            "qwen/qwen3-coder",
-            "deepseek/deepseek-r1",
-            "deepseek/deepseek-chat-v3-0324",
-            "openai/gpt-4.1-mini",
-            "anthropic/claude-sonnet-4",
-            "google/gemini-2.5-flash",
-            "google/gemini-2.5-pro",
-        ],
     },
     {
         "id": "codex_cli",
         "label": "Codex CLI",
         "description": "Headless codex exec using an authenticated ChatGPT/Codex session.",
         "default_model": "gpt-6-luna",
-        "models": [
-            "gpt-6-luna",
-            "gpt-6.1-sol",
-            "gpt-6.3-astra",
-            "o4-mini",
-        ],
     },
     {
         "id": "openai_api",
         "label": "OpenAI-Compatible / Ollama",
         "description": "Any OpenAI-compatible HTTP endpoint (including local Ollama).",
-        "default_model": "qwen2.5-coder:14b",
-        "models": [
-            "qwen2.5-coder:14b",
-            "qwen2.5-coder:32b",
-            "qwen2.5-coder:7b",
-            "deepseek-r1:14b",
-            "gpt-4.1-mini",
-            "gpt-4.1",
-        ],
+        "default_model": "",
     },
 ]
 
 _VALID_BACKENDS = {p["id"] for p in PROVIDER_CATALOG}
+
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_MODEL_CACHE_TTL_SECONDS = 120.0
+
+
+def _fetch_openai_models(url: str, *, api_key: str = "", timeout: float = 6.0) -> list[str]:
+    headers = {"User-Agent": "OpenDecompile-UI", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in data:
+        if isinstance(item, dict):
+            mid = item.get("id")
+            if isinstance(mid, str) and mid.strip() and mid not in seen:
+                seen.add(mid)
+                models.append(mid.strip())
+    return models
+
+
+def discover_provider_models(
+    backend: str,
+    *,
+    base_url: str | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Fetch live available model IDs for a provider (no hardcoded lists)."""
+    if backend not in _VALID_BACKENDS:
+        raise HTTPException(status_code=400, detail=f"Unsupported backend: {backend}")
+
+    clean_base = (base_url or "").strip().rstrip("/")
+    cache_key = (backend, clean_base)
+    now = time.monotonic()
+    if not refresh:
+        with _MODEL_CACHE_LOCK:
+            cached = _MODEL_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _MODEL_CACHE_TTL_SECONDS:
+                return cached[1]
+
+    models: list[str] = []
+    source = ""
+    error: str | None = None
+
+    if backend == "opencode_cli":
+        oc_bin = shutil.which("opencode")
+        source = "opencode models"
+        if not oc_bin:
+            error = "opencode CLI is not installed in this container."
+        else:
+            try:
+                proc = subprocess.run(
+                    [oc_bin, "models"],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                else:
+                    seen: set[str] = set()
+                    for line in proc.stdout.splitlines():
+                        item = line.strip()
+                        if item and "/" in item and " " not in item and item not in seen:
+                            seen.add(item)
+                            models.append(item)
+            except Exception as exc:
+                error = str(exc)
+
+    elif backend == "opencode_zen":
+        zen_base = clean_base or os.environ.get("GHIDRA_RE_OPENCODE_ZEN_BASE_URL", "").strip()
+        if not zen_base:
+            zen_base = "https://opencode.ai/zen/v1"
+        url = f"{zen_base.rstrip('/')}/models"
+        source = url
+        api_key = os.environ.get("OPENCODE_API_KEY") or os.environ.get(
+            "GHIDRA_RE_OPENCODE_API_KEY", ""
+        )
+        try:
+            models = _fetch_openai_models(url, api_key=api_key)
+        except Exception as exc:
+            error = str(exc)
+
+    elif backend == "openrouter":
+        or_base = clean_base or os.environ.get("GHIDRA_RE_OPENROUTER_BASE_URL", "").strip()
+        if not or_base:
+            or_base = "https://openrouter.ai/api/v1"
+        url = f"{or_base.rstrip('/')}/models"
+        source = url
+        api_key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get(
+            "GHIDRA_RE_OPENROUTER_API_KEY", ""
+        )
+        try:
+            models = _fetch_openai_models(url, api_key=api_key)
+        except Exception as exc:
+            error = str(exc)
+
+    elif backend == "openai_api":
+        target_base = clean_base or os.environ.get("GHIDRA_RE_LLM_BASE_URL", "").strip()
+        if not target_base:
+            target_base = "http://host.docker.internal:11434/v1"
+        url = f"{target_base.rstrip('/')}/models"
+        source = url
+        api_key = os.environ.get("GHIDRA_RE_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        try:
+            models = _fetch_openai_models(url, api_key=api_key, timeout=4.0)
+        except Exception as exc:
+            error = f"Could not reach {url}: {exc}"
+
+    elif backend == "codex_cli":
+        cache_file = Path.home() / ".codex" / "models_cache.json"
+        source = str(cache_file)
+        if cache_file.is_file():
+            try:
+                raw = json.loads(cache_file.read_text(encoding="utf-8"))
+                items = raw.get("models", []) if isinstance(raw, dict) else []
+                for item in items:
+                    if isinstance(item, dict):
+                        slug = item.get("slug") or item.get("id")
+                        if isinstance(slug, str) and slug.strip():
+                            models.append(slug.strip())
+            except Exception as exc:
+                error = str(exc)
+        if not models and not error:
+            error = "Codex CLI has no live models listing endpoint; type any model ID above."
+
+    result = {
+        "backend": backend,
+        "models": models,
+        "source": source,
+        "error": error,
+    }
+    if models:
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[cache_key] = (now, result)
+    return result
 
 
 class _SnapshotCache:
@@ -1337,6 +1434,19 @@ def create_app(
             lang=lang,
             arch=arch,
             q=q,
+        )
+
+    @app.get("/api/providers/{backend}/models")
+    async def provider_models(
+        backend: str,
+        base_url: str | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            discover_provider_models,
+            backend,
+            base_url=base_url,
+            refresh=refresh,
         )
 
     @app.get("/api/runner/status")

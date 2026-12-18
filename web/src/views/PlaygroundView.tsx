@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from "react";
-import { Cpu, FileCode2, Sparkles, Upload, X } from "lucide-react";
+import { CheckCircle2, Cpu, FileCode2, Loader2, Sparkles, Upload, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ModelSelect, Select, type SelectOption } from "@/components/ui/dropdown";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type PlaygroundResult, type PlaygroundStatus } from "@/lib/api";
@@ -61,8 +62,21 @@ export function PlaygroundView() {
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
 
   const [running, setRunning] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PlaygroundResult | null>(null);
+
+  useEffect(() => {
+    if (!running) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -407,15 +421,111 @@ export function PlaygroundView() {
             disabled={!file || running || status?.enabled === false}
             className="h-10 w-full"
           >
-            <Cpu className="size-4" strokeWidth={1.75} />
-            {running ? "Analyzing..." : "Analyze binary"}
+            {running ? (
+              <>
+                <Loader2 className="size-4 animate-spin" strokeWidth={2} />
+                Analyzing ({elapsedSec}s)...
+              </>
+            ) : (
+              <>
+                <Cpu className="size-4" strokeWidth={1.75} />
+                Analyze binary
+              </>
+            )}
           </Button>
         </div>
       </section>
 
       {/* Right island: Results */}
       <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {!result ? (
+        {running ? (
+          <div className="flex flex-1 flex-col items-center justify-center p-8">
+            <div className="w-full max-w-md space-y-5 rounded-2xl border border-border bg-canvas/55 p-6 shadow-lg">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <span className="flex size-10 items-center justify-center rounded-xl border border-primary/30 bg-primary-soft text-primary">
+                    <Loader2 className="size-5 animate-spin" strokeWidth={2} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-sm font-semibold text-foreground">
+                      {file?.name ?? "binary"}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      Running static Ghidra analysis{runLlm ? ` + ${llmModel}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <Badge variant="accent" className="font-mono">
+                  {elapsedSec}s
+                </Badge>
+              </div>
+
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-300"
+                  style={{
+                    width: `${Math.min(92, Math.max(10, elapsedSec * (runLlm ? 2 : 3)))}%`,
+                  }}
+                />
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                {[
+                  { label: "Upload & binary format check", activeAt: 0, doneAt: 1 },
+                  { label: "Ghidra Headless import & auto-analysis", activeAt: 1, doneAt: 32 },
+                  {
+                    label: "Decompiling entry function & callees",
+                    activeAt: 32,
+                    doneAt: runLlm ? 45 : 999,
+                  },
+                  ...(runLlm
+                    ? [
+                        {
+                          label: `LLM reconstruction (${llmModel})`,
+                          activeAt: 45,
+                          doneAt: 999,
+                        },
+                      ]
+                    : []),
+                ].map((step) => {
+                  const isDone = elapsedSec >= step.doneAt;
+                  const isActive = !isDone && elapsedSec >= step.activeAt;
+                  return (
+                    <div key={step.label} className="flex items-center gap-2.5">
+                      {isDone ? (
+                        <CheckCircle2 className="size-4 shrink-0 text-success" strokeWidth={2} />
+                      ) : isActive ? (
+                        <Loader2
+                          className="size-4 shrink-0 animate-spin text-primary"
+                          strokeWidth={2}
+                        />
+                      ) : (
+                        <span className="size-4 shrink-0 rounded-full border border-border-strong" />
+                      )}
+                      <span
+                        className={
+                          isDone
+                            ? "text-muted-foreground"
+                            : isActive
+                              ? "font-medium text-foreground"
+                              : "text-subtle-foreground"
+                        }
+                      >
+                        {step.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <Skeleton className="h-3.5 w-3/4" />
+                <Skeleton className="h-3.5 w-full" />
+                <Skeleton className="h-3.5 w-5/6" />
+              </div>
+            </div>
+          </div>
+        ) : !result ? (
           <EmptyState
             title="Bring your own binary"
             description="Drop any .exe, .dll, .so, or .o file on the left to inspect its stripped Ghidra pseudo-C, disassembly, and optional LLM reconstruction."

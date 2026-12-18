@@ -799,6 +799,13 @@ export function BatchView() {
               </div>
             </div>
 
+            {config.cpu_workers > 4 && (
+              <div className="rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+                {config.cpu_workers} CPU workers can exhaust the 8 GB container RAM (Ghidra JVMs)
+                and trigger OOM (exit -9). Recommended: 2–3.
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">

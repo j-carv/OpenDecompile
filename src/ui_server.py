@@ -1394,8 +1394,16 @@ class _BatchRunner:
     def _read_output(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
-            with self._lock:
-                self._logs.append(line.rstrip("\r\n"))
+            cleaned = line.rstrip("\r\n")
+            if cleaned:
+                with self._lock:
+                    self._logs.append(cleaned)
+        rc = proc.wait()
+        with self._lock:
+            msg = f"[runner] Process exited with code {rc}"
+            if rc in (-9, 137):
+                msg += " (SIGKILL / OOM — lower cpu_workers to 2-3)"
+            self._logs.append(msg)
 
     def status(self) -> dict[str, Any] | None:
         with self._lock:
@@ -1422,6 +1430,7 @@ class _BatchRunner:
             cfg_path.write_text(rendered["toml"], encoding="utf-8")
             cmd = [
                 sys.executable,
+                "-u",
                 "-m",
                 "scripts.run_pipeline",
                 "--config",
@@ -1429,6 +1438,7 @@ class _BatchRunner:
                 "--output-dir",
                 str(self._output_dir),
             ]
+            env = {**os.environ, "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb"}
             self._logs.clear()
             self._proc = subprocess.Popen(
                 cmd,
@@ -1436,10 +1446,16 @@ class _BatchRunner:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                env=env,
             )
             self._started_at = datetime.now(UTC).isoformat()
             self._command = " ".join(shlex.quote(c) for c in cmd)
             self._config = cfg.model_dump()
+            self._logs.append(
+                f"[runner] Started PID {self._proc.pid} | {cfg.llm_backend} · "
+                f"{cfg.reconstructor_model} | num_samples={cfg.num_samples} | "
+                f"llm_workers={cfg.llm_workers} cpu_workers={cfg.cpu_workers}"
+            )
             threading.Thread(target=self._read_output, args=(self._proc,), daemon=True).start()
         return self.status() or {}
 

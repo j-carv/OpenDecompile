@@ -10,6 +10,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -723,11 +724,24 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                     test_ratio=config.test_ratio,
                 )
 
+    is_tty = sys.stdout.isatty()
+    completed_count = 0
+    last_log_ts = 0.0
+    if not is_tty:
+        print(
+            f"[pipeline] Starting {len(pending_jobs)} pending jobs "
+            f"(resumed={metrics.resumed_verified}, llm_workers={llm_workers}, "
+            f"cpu_workers={cpu_workers}, backend={config.llm_backend}, "
+            f"model={config.reconstructor_model})",
+            flush=True,
+        )
+
     async with AsyncLLMClient(config) as llm_client:
         generator = SourceGenerator(llm_client, config)
         reconstructor = CodeReconstructor(llm_client, config)
 
         async def _worker(job: PipelineJob, live: Live) -> None:
+            nonlocal completed_count, last_log_ts
             async with job_semaphore:
                 free_gb = get_free_disk_gb(output_dir)
                 async with metrics_lock:
@@ -757,9 +771,34 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                 await _maybe_auto_export()
                 progress.advance(task_id)
                 live.update(_render_dashboard(metrics, progress))
+                if not is_tty:
+                    async with metrics_lock:
+                        completed_count += 1
+                        now = time.monotonic()
+                        if (
+                            completed_count == 1
+                            or completed_count == len(pending_jobs)
+                            or now - last_log_ts >= 1.5
+                        ):
+                            last_log_ts = now
+                            attempted = metrics.verified + metrics.fail_fuzz + metrics.fail_asan
+                            rate = (
+                                f"{100.0 * metrics.verified / attempted:.1f}%"
+                                if attempted > 0
+                                else "—"
+                            )
+                            print(
+                                f"[{completed_count}/{len(pending_jobs)}] "
+                                f"verified={metrics.verified} failed={metrics.total_failed} "
+                                f"(fuzz={rate}) | {job.job_key} | free={free_gb:.1f}GB",
+                                flush=True,
+                            )
 
         with Live(
-            _render_dashboard(metrics, progress), console=console, refresh_per_second=4
+            _render_dashboard(metrics, progress),
+            console=console,
+            refresh_per_second=4,
+            disable=not is_tty,
         ) as live:
             await asyncio.gather(*(_worker(job, live) for job in pending_jobs))
 

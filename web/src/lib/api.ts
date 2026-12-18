@@ -327,6 +327,7 @@ export interface ExportSummary {
   train_parquet: string;
   test_parquet: string;
   jsonl_path: string;
+  updated_cards?: string[];
 }
 
 export interface SettingsUpdatePayload {

@@ -1666,6 +1666,7 @@ def create_app(
             )
 
         def _do_export() -> dict[str, Any]:
+            from scripts.dataset_stats import compute_dataset_stats, update_dataset_card
             from src.exporter import (
                 DatasetRecord,
                 export_dataset_to_parquet,
@@ -1690,6 +1691,20 @@ def create_app(
 
             summary = export_dataset_to_parquet(records, resolved_output)
             jsonl_path = export_records_to_jsonl(records, resolved_output / "verified.jsonl")
+
+            stats = compute_dataset_stats(db_path)
+            updated_cards: list[str] = []
+            repo_card = Path("dataset_card/README.md")
+            out_card = resolved_output / "README.md"
+            if repo_card.is_file():
+                update_dataset_card(repo_card, stats)
+                updated_cards.append(str(repo_card))
+                out_card.write_text(repo_card.read_text(encoding="utf-8"), encoding="utf-8")
+                updated_cards.append(str(out_card))
+            else:
+                update_dataset_card(out_card, stats)
+                updated_cards.append(str(out_card))
+
             return {
                 "total_input_records": summary.total_input_records,
                 "deduplicated_records": summary.deduplicated_records,
@@ -1699,6 +1714,7 @@ def create_app(
                 "train_parquet": str(summary.train_parquet),
                 "test_parquet": str(summary.test_parquet),
                 "jsonl_path": str(jsonl_path),
+                "updated_cards": updated_cards,
             }
 
         try:

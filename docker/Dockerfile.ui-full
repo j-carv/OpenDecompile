@@ -23,6 +23,7 @@ COPY src ./src
 COPY scripts ./scripts
 COPY configs ./configs
 COPY prompts ./prompts
+COPY dataset_card ./dataset_card
 COPY --from=web-builder /web/dist ./web/dist
 
 EXPOSE 8000

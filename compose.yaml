@@ -59,4 +59,8 @@ services:
       OPENDECOMPILE_ENABLE_PLAYGROUND: "1"
     entrypoint: []
     command: ["python", "-m", "src.ui_server", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - ./output:/workspace/output
+      - ./configs:/workspace/configs:ro
+      - ./dataset_card:/workspace/dataset_card
     restart: unless-stopped

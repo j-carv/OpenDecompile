@@ -955,6 +955,9 @@ export function BatchView() {
                 Exported {formatNumber(exportResult.deduplicated_records)} unique records (
                 {formatNumber(exportResult.train_count)} train /{" "}
                 {formatNumber(exportResult.test_count)} test)
+                {exportResult.updated_cards && exportResult.updated_cards.length > 0
+                  ? " · README card updated"
+                  : ""}
               </span>
               <span className="font-mono text-[11px] opacity-90">
                 {exportResult.train_parquet}

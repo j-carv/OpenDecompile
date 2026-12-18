@@ -61,13 +61,9 @@ elseif ($Backend -eq "openrouter") {
     }
 }
 elseif ($Backend -eq "opencode_cli") {
-    $OcData = Join-Path $env:USERPROFILE ".local\share\opencode"
-    $OcCfg = Join-Path $env:USERPROFILE ".config\opencode"
-    if (Test-Path $OcData) {
-        $ArgsList += @("-v", "${OcData}:/root/.local/share/opencode")
-    }
-    if (Test-Path $OcCfg) {
-        $ArgsList += @("-v", "${OcCfg}:/root/.config/opencode:ro")
+    $OcAuth = Join-Path $env:USERPROFILE ".local\share\opencode\auth.json"
+    if (Test-Path $OcAuth) {
+        $ArgsList += @("-v", "${OcAuth}:/root/.local/share/opencode/auth.json:ro")
     }
 }
 elseif ($Backend -eq "opencode_zen") {

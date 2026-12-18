@@ -57,7 +57,7 @@ export function PlaygroundView() {
   const [runLlm, setRunLlm] = useState(false);
 
   const [llmBackend, setLlmBackend] = useState("opencode_cli");
-  const [llmModel, setLlmModel] = useState("opencode/qwen3-coder");
+  const [llmModel, setLlmModel] = useState("opencode/deepseek-v4.1-flash-free");
   const [llmEffort, setLlmEffort] = useState("medium");
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
 

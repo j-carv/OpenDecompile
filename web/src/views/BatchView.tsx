@@ -50,8 +50,8 @@ const ALL_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 
 const DEFAULT_CONFIG: BatchConfig = {
   llm_backend: "opencode_cli",
-  generator_model: "opencode/qwen3-coder",
-  reconstructor_model: "opencode/qwen3-coder",
+  generator_model: "opencode/deepseek-v4.1-flash-free",
+  reconstructor_model: "opencode/deepseek-v4.1-flash-free",
   generator_reasoning_effort: "low",
   reconstructor_reasoning_effort: "medium",
   llm_base_url: "",
@@ -86,8 +86,8 @@ const QUICK_PRESETS: QuickPreset[] = [
     tag: "free",
     patch: {
       llm_backend: "opencode_cli",
-      generator_model: "opencode/qwen3-coder",
-      reconstructor_model: "opencode/qwen3-coder",
+      generator_model: "opencode/deepseek-v4.1-flash-free",
+      reconstructor_model: "opencode/deepseek-v4.1-flash-free",
       generator_reasoning_effort: "low",
       reconstructor_reasoning_effort: "medium",
       llm_base_url: "",

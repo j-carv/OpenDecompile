@@ -82,14 +82,23 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "id": "opencode_cli",
         "label": "OpenCode CLI",
         "description": "Headless opencode run (free-tier opencode/* and OpenCode Go models).",
-        "default_model": "opencode/qwen3-coder",
+        "default_model": "opencode/deepseek-v4.1-flash-free",
         "models": [
-            "opencode/qwen3-coder",
-            "opencode/gpt-5-nano",
-            "opencode/grok-code",
-            "opencode-go/qwen3-coder",
-            "opencode-go/claude-sonnet-4",
-            "opencode-go/gpt-5",
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/big-pickle",
+            "opencode/nemotron-3.5-lightning-free",
+            "opencode/nemotron-3.5-super-vl-free",
+            "opencode/mimo-v2.6-flash-free",
+            "opencode/flint-v1.1-free",
+            "opencode/hy4-flash-free",
+            "opencode/iceman-free",
+            "opencode/muse-ember-1.1-free",
+            "opencode/subq-savant-1.4-free",
+            "opencode-go/qwen4-max",
+            "opencode-go/deepseek-v4-pro",
+            "opencode-go/gpt-6-luna",
+            "opencode-go/claude-haiku-5-5",
+            "opencode-go/gemini-4-argon",
         ],
     },
     {
@@ -930,8 +939,8 @@ class BatchConfigRequest(BaseModel):
     """Validated pipeline batch configuration for command rendering and optional execution."""
 
     llm_backend: str = "opencode_cli"
-    generator_model: str = "opencode/qwen3-coder"
-    reconstructor_model: str = "opencode/qwen3-coder"
+    generator_model: str = "opencode/deepseek-v4.1-flash-free"
+    reconstructor_model: str = "opencode/deepseek-v4.1-flash-free"
     generator_reasoning_effort: str = "low"
     reconstructor_reasoning_effort: str = "medium"
     llm_base_url: str = ""
@@ -1377,7 +1386,7 @@ def create_app(
     def playground_status() -> dict[str, Any]:
         ghidra_ok = False
         default_backend = "opencode_cli"
-        default_model = "opencode/qwen3-coder"
+        default_model = "opencode/deepseek-v4.1-flash-free"
         default_effort = "medium"
         try:
             from src.config import PipelineConfig

@@ -64,7 +64,7 @@ cd web && npm ci && npm run build
 - **SQLite concurrency & OneDrive safety:** Keep `timeout=30.0`, `PRAGMA busy_timeout = 30000`, `PRAGMA synchronous = NORMAL`, `PRAGMA journal_mode = WAL`, and `_run_with_retry` in `CheckpointStore` (`src/exporter.py`). The WebUI must **always** open SQLite strictly read-only.
 - **No secrets in git or Linux containers:**
   - Never commit `.env`, `auth.json`, `output*/`, `*.parquet`, or `*.sqlite3`.
-  - On Windows, when running `codex_cli` in Docker, mount **only** `~/.codex/auth.json` — never mount the entire `~/.codex` directory (Windows `config.toml` contains Windows MCP/hook paths that break Linux Codex).
+  - On Windows, when running `codex_cli` or `opencode_cli` in Docker, mount **only** `auth.json` (`~/.codex/auth.json` or `~/.local/share/opencode/auth.json`) — never mount the entire `~/.codex` or `~/.local/share/opencode` directory (Windows paths and host SQLite `opencode.db` over 9p cause `disk I/O error` in Linux containers).
 - **Honest verification wording:** Describe the 2,000-input differential fuzzer + ASan/UBSan as **strong empirical verification**, never as a formal mathematical (SMT) equivalence proof.
 
 ---

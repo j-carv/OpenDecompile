@@ -158,7 +158,7 @@ class GhidraRunner:
             self.config.ghidra_max_callee_depth if max_callee_depth is None else max_callee_depth
         )
         timeout = self.config.ghidra_timeout_seconds if timeout_seconds is None else timeout_seconds
-        analysis_timeout = min(max(30, timeout - 15), 120) if timeout_seconds is not None else 30
+        analysis_timeout = min(30, max(15, timeout // 3)) if timeout_seconds is not None else 30
 
         run_id = uuid.uuid4().hex[:12]
         start_time = time.monotonic()

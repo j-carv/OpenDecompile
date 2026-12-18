@@ -147,7 +147,7 @@ def is_internal_helper(program, func):
     return True
 
 
-def collect_functions(program, root_func, max_depth, task_monitor, max_functions=25):
+def collect_functions(program, root_func, max_depth, task_monitor, max_functions=12):
     ordered = [root_func]
     seen = set([root_func.getEntryPoint().getOffset()])
     queue = [(root_func, 0)]

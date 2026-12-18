@@ -1726,12 +1726,12 @@ def create_app(
         if len(raw_bytes) > 10 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
 
-        from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
+        from src.config import LLMBackend, PipelineConfig
         from src.decompiler_backends import create_decompiler
         from src.generator import strip_markdown_code_fences
         from src.ghidra_runner import GhidraError, GhidraRunner
         from src.llm_client import build_strict_json_schema, extract_json_object
-        from src.reconstructor import CodeReconstructor, ReconstructionResult
+        from src.reconstructor import ReconstructionResult
 
         overrides: dict[str, Any] = {}
         if req.llm_backend:
@@ -1839,17 +1839,21 @@ def create_app(
                 }
             )
 
-            try:
-                reconstructor = CodeReconstructor(None, cfg)  # type: ignore[arg-type]
-                system_prompt, user_prompt = reconstructor.build_prompts(
-                    decomp,
-                    source_lang=SourceLang(req.source_lang),
-                    arch=Architecture(req.arch),
-                    opt_level=OptLevel(req.opt_level),
-                )
-            except (ValueError, RuntimeError) as exc:
-                yield _ndjson({"type": "error", "detail": str(exc)})
-                return
+            system_prompt = (
+                "You are an expert reverse engineer. Analyze the stripped Ghidra pseudo-C and "
+                "disassembly of this real-world binary function, explain what it does step by step, "
+                "and reconstruct clean, readable equivalent source code in the requested language. "
+                "Always reply with a single valid JSON object containing `reasoning_trace` (string) "
+                "and `reconstructed_code` (string)."
+            )
+            user_prompt = (
+                f"Target language: {req.source_lang}\n"
+                f"Architecture: {req.arch}\n"
+                f"Optimization hint: {req.opt_level}\n"
+                f"Binary: {safe_name} ({fmt}, entry {decomp.entry_address})\n\n"
+                f"## Ghidra Pseudo-C\n```c\n{decomp.decompiled_c}\n```\n\n"
+                f"## Disassembly\n```asm\n{decomp.disassembly}\n```"
+            )
 
             thinking_chunks: list[str] = []
             text_chunks: list[str] = []
@@ -2067,20 +2071,23 @@ def create_app(
                                 yield _ndjson({"type": "llm_text", "delta": c_delta})
 
                 else:
-                    # Fallback for codex_cli or other backends: run non-streaming reconstruct
+                    # Fallback for codex_cli or other backends: run non-streaming complete_json
                     from src.llm_client import AsyncLLMClient, LLMClientError
 
                     try:
                         async with AsyncLLMClient(cfg) as llm_client:
-                            recon_client = CodeReconstructor(llm_client, cfg)
-                            recon = await recon_client.reconstruct(
-                                decomp,
-                                source_lang=SourceLang(req.source_lang),
-                                arch=Architecture(req.arch),
-                                opt_level=OptLevel(req.opt_level),
+                            recon = await llm_client.complete_json(
+                                model=cfg.reconstructor_model,
+                                system_prompt=system_prompt,
+                                user_prompt=user_prompt,
+                                response_model=ReconstructionResult,
+                                temperature=0.2,
+                                reasoning_effort=cfg.reconstructor_reasoning_effort,
                             )
-                        result["reasoning_trace"] = recon.reasoning_trace
-                        result["reconstructed_code"] = recon.reconstructed_code
+                        result["reasoning_trace"] = recon.reasoning_trace.strip()
+                        result["reconstructed_code"] = (
+                            strip_markdown_code_fences(recon.reconstructed_code) or None
+                        )
                         yield _ndjson({"type": "done", "result": result})
                         return
                     except (LLMClientError, ValueError, RuntimeError) as exc:
@@ -2098,9 +2105,8 @@ def create_app(
                 try:
                     parsed = extract_json_object(raw_text)
                     trace = str(parsed.get("reasoning_trace") or raw_thinking or "").strip()
-                    code = strip_markdown_code_fences(
-                        str(parsed.get("reconstructed_code") or raw_text)
-                    )
+                    raw_code = str(parsed.get("reconstructed_code") or "").strip()
+                    code = strip_markdown_code_fences(raw_code) if raw_code else ""
                 except ValueError:
                     trace = raw_thinking
                     code = strip_markdown_code_fences(raw_text)

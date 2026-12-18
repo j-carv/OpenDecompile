@@ -76,6 +76,7 @@ export function PlaygroundView() {
   const [stageMessage, setStageMessage] = useState("");
   const [activePhase, setActivePhase] = useState<"idle" | "ghidra" | "llm" | "done">("idle");
   const [activeTab, setActiveTab] = useState("pseudo");
+  const [ghidraLogs, setGhidraLogs] = useState<string[]>([]);
   const [liveThinking, setLiveThinking] = useState("");
   const [liveOutput, setLiveOutput] = useState("");
   const [liveTokens, setLiveTokens] = useState<PlaygroundTokens | null>(null);
@@ -85,6 +86,7 @@ export function PlaygroundView() {
   const [result, setResult] = useState<PlaygroundResult | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const ghidraEndRef = useRef<HTMLDivElement | null>(null);
   const thinkingEndRef = useRef<HTMLDivElement | null>(null);
   const outputEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -97,6 +99,10 @@ export function PlaygroundView() {
     }, 250);
     return () => window.clearInterval(timer);
   }, [running]);
+
+  useEffect(() => {
+    ghidraEndRef.current?.scrollIntoView({ block: "end" });
+  }, [ghidraLogs]);
 
   useEffect(() => {
     thinkingEndRef.current?.scrollIntoView({ block: "end" });
@@ -180,6 +186,7 @@ export function PlaygroundView() {
     setRunning(true);
     setError(null);
     setResult(null);
+    setGhidraLogs([]);
     setLiveThinking("");
     setLiveOutput("");
     setLiveTokens(null);
@@ -216,6 +223,8 @@ export function PlaygroundView() {
             setActivePhase(ev.stage);
             setStageMessage(ev.message);
             if (ev.stage === "llm") setActiveTab("stream");
+          } else if (ev.type === "ghidra_log") {
+            setGhidraLogs((prev) => [...prev.slice(-80), ev.line]);
           } else if (ev.type === "ghidra_done") {
             setResult(ev.result);
             setActiveTab(runLlm ? "stream" : "pseudo");
@@ -539,8 +548,8 @@ export function PlaygroundView() {
       {/* Right island: Results & real-time LLM stream */}
       <section className="island flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {running && !result ? (
-          <div className="flex flex-1 flex-col items-center justify-center p-8">
-            <div className="w-full max-w-md space-y-4 rounded-2xl border border-border bg-canvas/55 p-6 shadow-lg">
+          <div className="flex flex-1 flex-col items-center justify-center p-6">
+            <div className="w-full max-w-2xl space-y-4 rounded-2xl border border-border bg-canvas/55 p-6 shadow-lg">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <span className="flex size-10 items-center justify-center rounded-xl border border-primary/30 bg-primary-soft text-primary">
@@ -559,11 +568,18 @@ export function PlaygroundView() {
                   {elapsedSec}s
                 </Badge>
               </div>
-              <div className="space-y-2 pt-1">
-                <Skeleton className="h-3.5 w-3/4" />
-                <Skeleton className="h-3.5 w-full" />
-                <Skeleton className="h-3.5 w-5/6" />
-              </div>
+              {ghidraLogs.length > 0 ? (
+                <div className="code-scroll max-h-64 overflow-y-auto rounded-lg border border-border bg-surface/60 p-3 font-mono text-[11.5px] leading-relaxed text-secondary-foreground whitespace-pre-wrap break-all">
+                  {ghidraLogs.join("\n")}
+                  <div ref={ghidraEndRef} />
+                </div>
+              ) : (
+                <div className="space-y-2 pt-1">
+                  <Skeleton className="h-3.5 w-3/4" />
+                  <Skeleton className="h-3.5 w-full" />
+                  <Skeleton className="h-3.5 w-5/6" />
+                </div>
+              )}
             </div>
           </div>
         ) : !result ? (

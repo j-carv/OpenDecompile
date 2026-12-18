@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -131,6 +132,7 @@ class GhidraRunner:
         *,
         max_callee_depth: int | None = None,
         timeout_seconds: int | None = None,
+        on_line: Callable[[str], None] | None = None,
     ) -> DecompilationResult:
         """Import a stripped binary into a temporary Ghidra project and extract pseudo-C + disasm."""
         binary_path = binary_path.resolve()
@@ -158,7 +160,7 @@ class GhidraRunner:
             self.config.ghidra_max_callee_depth if max_callee_depth is None else max_callee_depth
         )
         timeout = self.config.ghidra_timeout_seconds if timeout_seconds is None else timeout_seconds
-        analysis_timeout = min(25, max(15, timeout // 4)) if timeout_seconds is not None else 30
+        analysis_timeout = min(15, max(10, timeout // 6)) if timeout_seconds is not None else 30
 
         run_id = uuid.uuid4().hex[:12]
         start_time = time.monotonic()
@@ -192,12 +194,28 @@ class GhidraRunner:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.STDOUT if on_line is not None else subprocess.PIPE,
                 text=True,
                 start_new_session=True,
             )
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                if on_line is not None:
+                    assert proc.stdout is not None
+                    lines: list[str] = []
+                    deadline = time.monotonic() + timeout
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        lines.append(line)
+                        with contextlib.suppress(Exception):
+                            on_line(line)
+                        if time.monotonic() > deadline:
+                            raise subprocess.TimeoutExpired(cmd, timeout)
+                    remaining = max(0.1, deadline - time.monotonic())
+                    proc.wait(timeout=remaining)
+                    stdout = "\n".join(lines)
+                    stderr = ""
+                else:
+                    stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(proc.pid, signal.SIGKILL)

@@ -325,6 +325,7 @@ export interface PlaygroundTokens {
 
 export type PlaygroundStreamEvent =
   | { type: "stage"; stage: "ghidra" | "llm"; message: string }
+  | { type: "ghidra_log"; line: string }
   | { type: "ghidra_done"; result: PlaygroundResult }
   | { type: "llm_event"; event: string; detail?: string }
   | { type: "llm_thinking"; delta: string }

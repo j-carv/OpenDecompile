@@ -249,8 +249,8 @@ def main():
             "Failed to locate or create function at address {}".format(target_addr)
         )
 
-    max_funcs = 4 if max_depth <= 1 else 12
-    decomp_timeout = 30 if max_depth <= 1 else 60
+    max_funcs = 2 if max_depth <= 1 else 12
+    decomp_timeout = 20 if max_depth <= 1 else 60
     functions = collect_functions(
         program, root_func, max_depth, task_monitor, max_functions=max_funcs
     )
@@ -272,6 +272,11 @@ def main():
         root_signature = ""
 
         for idx, func in enumerate(functions):
+            println(
+                "ExportDecomp: decompiling {} ({}/{})".format(
+                    func.getName(), idx + 1, len(functions)
+                )
+            )
             c_code, signature = decompile_function(
                 decomp, func, task_monitor, timeout_sec=decomp_timeout
             )

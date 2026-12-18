@@ -1768,24 +1768,48 @@ def create_app(
                 bin_path = Path(tmp_str) / safe_name
                 bin_path.write_bytes(raw_bytes)
                 decompiler = create_decompiler(cfg)
-                try:
-                    if isinstance(decompiler, GhidraRunner):
+                if isinstance(decompiler, GhidraRunner):
+                    loop = asyncio.get_running_loop()
+                    line_q: asyncio.Queue[str | None] = asyncio.Queue()
+
+                    def _on_line(line: str) -> None:
+                        cleaned = line.strip()
+                        if cleaned:
+                            loop.call_soon_threadsafe(line_q.put_nowait, cleaned)
+
+                    def _run_ghidra() -> Any:
+                        try:
+                            return decompiler.decompile_function(
+                                bin_path,
+                                req.entry_offset,
+                                max_callee_depth=1,
+                                timeout_seconds=180,
+                                on_line=_on_line,
+                            )
+                        finally:
+                            loop.call_soon_threadsafe(line_q.put_nowait, None)
+
+                    task = asyncio.create_task(asyncio.to_thread(_run_ghidra))
+                    while True:
+                        item = await line_q.get()
+                        if item is None:
+                            break
+                        yield _ndjson({"type": "ghidra_log", "line": item})
+                    try:
+                        decomp = await task
+                    except (GhidraError, RuntimeError) as exc:
+                        yield _ndjson({"type": "error", "detail": str(exc)})
+                        return
+                else:
+                    try:
                         decomp = await asyncio.to_thread(
                             decompiler.decompile_function,
                             bin_path,
                             req.entry_offset,
-                            max_callee_depth=1,
-                            timeout_seconds=180,
                         )
-                    else:
-                        decomp = await asyncio.to_thread(
-                            decompiler.decompile_function,
-                            bin_path,
-                            req.entry_offset,
-                        )
-                except (GhidraError, RuntimeError) as exc:
-                    yield _ndjson({"type": "error", "detail": str(exc)})
-                    return
+                    except (GhidraError, RuntimeError) as exc:
+                        yield _ndjson({"type": "error", "detail": str(exc)})
+                        return
 
             result: dict[str, Any] = {
                 "filename": safe_name,

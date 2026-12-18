@@ -14,13 +14,72 @@ from ghidra.util.task import ConsoleTaskMonitor
 
 
 IGNORED_SECTIONS = set([".plt", ".plt.got", ".plt.sec", ".init", ".fini"])
+PREFERRED_ENTRY_NAMES = (
+    "target_fn",
+    "main",
+    "wmain",
+    "WinMain",
+    "wWinMain",
+    "_main",
+    "DllMain",
+    "entry",
+    "_start",
+)
 
 
 def parse_offset(raw_value):
     text = str(raw_value).strip()
+    if text.lower() == "auto" or text == "":
+        return 0
     if text.startswith("0x") or text.startswith("0X"):
         return int(text, 16)
     return int(text, 10)
+
+
+def _is_executable_addr(program, addr):
+    if addr is None:
+        return False
+    memory = program.getMemory()
+    if not memory.contains(addr):
+        return False
+    block = memory.getBlock(addr)
+    return block is not None and block.isExecute()
+
+
+def find_auto_entry_address(program):
+    """Locate a sensible entry-point function for real PE/ELF/Mach-O binaries."""
+    sym_table = program.getSymbolTable()
+    fm = program.getFunctionManager()
+
+    # 1. Prefer well-known entry symbols (main, WinMain, entry, _start, etc.)
+    for name in PREFERRED_ENTRY_NAMES:
+        syms = sym_table.getSymbols(name)
+        while syms.hasNext():
+            sym = syms.next()
+            if sym.isExternal():
+                continue
+            addr = sym.getAddress()
+            if _is_executable_addr(program, addr):
+                return addr
+
+    # 2. Fall back to declared external entry points (PE AddressOfEntryPoint / ELF e_entry)
+    entries = sym_table.getExternalEntryPointIterator()
+    while entries.hasNext():
+        addr = entries.next()
+        if _is_executable_addr(program, addr):
+            return addr
+
+    # 3. Last resort: first non-external, non-thunk executable function
+    funcs = fm.getFunctions(True)
+    while funcs.hasNext():
+        func = funcs.next()
+        if func.isExternal() or func.isThunk():
+            continue
+        addr = func.getEntryPoint()
+        if _is_executable_addr(program, addr):
+            return addr
+
+    return None
 
 
 def resolve_target_address(program, offset_int):
@@ -36,10 +95,16 @@ def resolve_target_address(program, offset_int):
         candidates.append(direct)
 
     for addr in candidates:
-        if addr is not None and memory.contains(addr):
-            block = memory.getBlock(addr)
-            if block is not None and block.isExecute():
-                return addr
+        if _is_executable_addr(program, addr):
+            return addr
+
+    # For real-world executables (PE/ELF/Mach-O), offset 0 points at the file header (e.g. MZ).
+    # Automatically jump to the real entry point / main function when offset 0 isn't executable.
+    if offset_int == 0:
+        auto_addr = find_auto_entry_address(program)
+        if auto_addr is not None:
+            println("ExportDecomp: auto-detected entry point at {}".format(auto_addr))
+            return auto_addr
 
     for addr in candidates:
         if addr is not None and memory.contains(addr):
@@ -82,12 +147,12 @@ def is_internal_helper(program, func):
     return True
 
 
-def collect_functions(program, root_func, max_depth, task_monitor):
+def collect_functions(program, root_func, max_depth, task_monitor, max_functions=25):
     ordered = [root_func]
     seen = set([root_func.getEntryPoint().getOffset()])
     queue = [(root_func, 0)]
 
-    while queue:
+    while queue and len(ordered) < max_functions:
         current, depth = queue.pop(0)
         if depth >= max_depth:
             continue
@@ -99,6 +164,8 @@ def collect_functions(program, root_func, max_depth, task_monitor):
             key=lambda f: f.getEntryPoint().getOffset(),
         )
         for callee in sorted_callees:
+            if len(ordered) >= max_functions:
+                break
             if not is_internal_helper(program, callee):
                 continue
             key = callee.getEntryPoint().getOffset()

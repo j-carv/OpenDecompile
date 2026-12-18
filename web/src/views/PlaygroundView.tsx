@@ -49,7 +49,7 @@ export function PlaygroundView() {
   const [status, setStatus] = useState<PlaygroundStatus | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [offsetText, setOffsetText] = useState("0x0");
+  const [offsetText, setOffsetText] = useState("");
   const [lang, setLang] = useState("c");
   const [arch, setArch] = useState("x86_64");
   const [optLevel, setOptLevel] = useState("-O2");
@@ -260,14 +260,18 @@ export function PlaygroundView() {
           <div className="space-y-3 rounded-xl border border-border bg-canvas/45 p-3.5">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                Entry offset (hex or decimal)
+                Entry offset (optional)
               </label>
               <Input
                 value={offsetText}
                 onChange={(e) => setOffsetText(e.target.value)}
-                placeholder="0x0"
+                placeholder="auto (or e.g. 0x1400)"
                 className="font-mono"
               />
+              <p className="mt-1 text-[11px] text-subtle-foreground">
+                Leave blank to auto-detect <code className="font-mono">main</code> / PE/ELF entry
+                point
+              </p>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
@@ -393,7 +397,7 @@ export function PlaygroundView() {
           </div>
 
           {error && (
-            <div className="rounded-lg border border-destructive/30 bg-destructive-soft px-3.5 py-2.5 text-xs text-destructive">
+            <div className="code-scroll max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-destructive/30 bg-destructive-soft px-3.5 py-2.5 font-mono text-xs text-destructive">
               {error}
             </div>
           )}
@@ -428,7 +432,8 @@ export function PlaygroundView() {
                 {result.reasoning_trace && <TabsTrigger value="reasoning">Reasoning</TabsTrigger>}
               </TabsList>
               <span className="truncate font-mono text-xs text-subtle-foreground">
-                {result.filename} · {result.format} · {result.elapsed_seconds}s
+                {result.filename} · {result.format}
+                {result.entry_address ? ` · ${result.entry_address}` : ""} · {result.elapsed_seconds}s
                 {result.reconstructor_model ? ` · ${result.reconstructor_model}` : ""}
               </span>
             </header>

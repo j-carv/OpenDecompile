@@ -1427,7 +1427,7 @@ def create_app(
 
         from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
         from src.decompiler_backends import create_decompiler
-        from src.ghidra_runner import GhidraError
+        from src.ghidra_runner import GhidraError, GhidraRunner
 
         overrides: dict[str, Any] = {}
         if req.llm_backend:
@@ -1454,11 +1454,20 @@ def create_app(
             bin_path.write_bytes(raw_bytes)
             decompiler = create_decompiler(cfg)
             try:
-                decomp = await asyncio.to_thread(
-                    decompiler.decompile_function,
-                    bin_path,
-                    req.entry_offset,
-                )
+                if isinstance(decompiler, GhidraRunner):
+                    decomp = await asyncio.to_thread(
+                        decompiler.decompile_function,
+                        bin_path,
+                        req.entry_offset,
+                        max_callee_depth=1,
+                        timeout_seconds=120,
+                    )
+                else:
+                    decomp = await asyncio.to_thread(
+                        decompiler.decompile_function,
+                        bin_path,
+                        req.entry_offset,
+                    )
             except (GhidraError, RuntimeError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1466,6 +1475,7 @@ def create_app(
             "filename": safe_name,
             "format": fmt,
             "size_bytes": len(raw_bytes),
+            "entry_address": decomp.entry_address,
             "decompiled_c": decomp.decompiled_c,
             "disassembly": decomp.disassembly,
             "elapsed_seconds": round(decomp.elapsed_seconds, 2),

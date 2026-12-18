@@ -258,6 +258,7 @@ export interface PlaygroundResult {
   filename: string;
   format: string;
   size_bytes: number;
+  entry_address?: string;
   decompiled_c: string;
   disassembly: string;
   elapsed_seconds: number;

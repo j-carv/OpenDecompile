@@ -270,14 +270,17 @@ export function App() {
           <span className="hidden h-4 w-px bg-border sm:inline-block" aria-hidden="true" />
           <span
             className={cn(
-              "text-xs font-medium tabular-nums",
+              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums",
               streamState === "live" && overview?.db_exists
-                ? "text-success"
+                ? "border-success/25 bg-success-soft text-success"
                 : streamState === "disconnected"
-                  ? "text-destructive"
-                  : "text-muted-foreground"
+                  ? "border-destructive/25 bg-destructive-soft text-destructive"
+                  : "border-border bg-surface text-muted-foreground"
             )}
           >
+            {streamState === "live" && overview?.db_exists && (
+              <span className="size-1.5 animate-pulse rounded-full bg-success" aria-hidden="true" />
+            )}
             {statusLabel}
           </span>
           <div className="flex items-center gap-0.5">
@@ -335,10 +338,10 @@ export function App() {
                       : undefined
                   }
                   className={cn(
-                    "relative inline-flex items-center rounded-md text-sm font-medium transition-colors duration-150 cursor-pointer",
+                    "relative inline-flex items-center rounded-lg text-sm font-medium transition-colors duration-150 cursor-pointer",
                     railExpanded ? "h-9 w-full justify-between px-3" : "size-10 justify-center",
                     active
-                      ? "bg-selection text-foreground"
+                      ? "bg-selection text-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r before:bg-primary"
                       : "text-muted-foreground hover:bg-surface hover:text-foreground"
                   )}
                 >

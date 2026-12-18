@@ -5,8 +5,8 @@ import { DiffView } from "@/components/DiffView";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/dropdown";
 import { Input } from "@/components/ui/input";
-import { NativeSelect } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type PaginatedResponse, type SampleDetail, type SampleSummary } from "@/lib/api";
@@ -336,43 +336,40 @@ export function SamplesView({
               className="pl-9"
             />
           </div>
-          <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex items-center gap-2")}>
-            <NativeSelect
-              aria-label="Language"
+          <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex flex-wrap items-center gap-2")}>
+            <Select
+              ariaLabel="Language"
               placeholder="All langs"
               value={lang}
-              onChange={(e) => setLang(e.target.value)}
-            >
-              {facets.source_lang.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
-            <NativeSelect
-              aria-label="Architecture"
+              onValueChange={setLang}
+              className={selectedJobKey ? "w-full" : "w-[130px]"}
+              options={[
+                { value: "", label: "All langs" },
+                ...facets.source_lang.map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
+            <Select
+              ariaLabel="Architecture"
               placeholder="All archs"
               value={arch}
-              onChange={(e) => setArch(e.target.value)}
-            >
-              {facets.arch.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
-            <NativeSelect
-              aria-label="Optimization"
+              onValueChange={setArch}
+              className={selectedJobKey ? "w-full" : "w-[130px]"}
+              options={[
+                { value: "", label: "All archs" },
+                ...facets.arch.map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
+            <Select
+              ariaLabel="Optimization"
               placeholder="All opts"
               value={optLevel}
-              onChange={(e) => setOptLevel(e.target.value)}
-            >
-              {facets.opt_level.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
+              onValueChange={setOptLevel}
+              className={selectedJobKey ? "w-full" : "w-[120px]"}
+              options={[
+                { value: "", label: "All opts" },
+                ...facets.opt_level.map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
           </div>
         </div>
 
@@ -415,8 +412,10 @@ export function SamplesView({
                   type="button"
                   onClick={() => onSelectJobKey(item.job_key)}
                   className={cn(
-                    "flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
-                    active ? "bg-selection" : "hover:bg-surface-hover"
+                    "relative flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
+                    active
+                      ? "bg-selection before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r before:bg-primary"
+                      : "hover:bg-surface-hover"
                   )}
                 >
                   <div className="min-w-0">

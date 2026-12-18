@@ -1,13 +1,36 @@
-import { useEffect, useMemo, useState, type ChangeEvent } from "react";
-import { Cpu, Upload } from "lucide-react";
+import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from "react";
+import { Cpu, FileCode2, Sparkles, Upload, X } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ModelSelect, Select, type SelectOption } from "@/components/ui/dropdown";
 import { Input } from "@/components/ui/input";
-import { NativeSelect } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type PlaygroundResult, type PlaygroundStatus } from "@/lib/api";
+import { FALLBACK_PROVIDERS, toEffortOptions, toProviderOptions } from "@/lib/providers";
+import { cn } from "@/lib/utils";
+
+const LANG_OPTIONS: SelectOption[] = [
+  { value: "c", label: "C11", mono: true },
+  { value: "cpp", label: "C++20", mono: true },
+  { value: "rust", label: "Rust", mono: true },
+  { value: "zig", label: "Zig 0.13", mono: true },
+];
+
+const ARCH_OPTIONS: SelectOption[] = [
+  { value: "x86_64", label: "x86_64", mono: true },
+  { value: "aarch64", label: "aarch64", mono: true },
+];
+
+const OPT_OPTIONS: SelectOption[] = [
+  { value: "-O0", label: "-O0", mono: true },
+  { value: "-O1", label: "-O1", mono: true },
+  { value: "-Os", label: "-Os", mono: true },
+  { value: "-O2", label: "-O2", mono: true },
+  { value: "-O3", label: "-O3", mono: true },
+];
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -25,6 +48,7 @@ function fileToBase64(file: File): Promise<string> {
 export function PlaygroundView() {
   const [status, setStatus] = useState<PlaygroundStatus | null>(null);
   const [file, setFile] = useState<File | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [offsetText, setOffsetText] = useState("0x0");
   const [lang, setLang] = useState("c");
   const [arch, setArch] = useState("x86_64");
@@ -54,10 +78,18 @@ export function PlaygroundView() {
     return () => controller.abort();
   }, []);
 
-  const providers = status?.providers ?? [];
+  const providers = useMemo(
+    () => (status?.providers && status.providers.length > 0 ? status.providers : FALLBACK_PROVIDERS),
+    [status?.providers]
+  );
+  const providerOptions = useMemo(() => toProviderOptions(providers), [providers]);
   const currentProvider = useMemo(
-    () => providers.find((p) => p.id === llmBackend) ?? null,
+    () => providers.find((p) => p.id === llmBackend) ?? providers[0],
     [providers, llmBackend]
+  );
+  const effortOptions = useMemo(
+    () => toEffortOptions(status?.efforts ?? []),
+    [status?.efforts]
   );
 
   function handleBackendChange(next: string) {
@@ -75,6 +107,16 @@ export function PlaygroundView() {
     const picked = e.target.files?.[0] ?? null;
     setFile(picked);
     setError(null);
+  }
+
+  function onDrop(e: DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    setDragging(false);
+    const picked = e.dataTransfer.files?.[0] ?? null;
+    if (picked) {
+      setFile(picked);
+      setError(null);
+    }
   }
 
   async function handleAnalyze() {
@@ -112,36 +154,34 @@ export function PlaygroundView() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col gap-2 lg:flex-row">
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
       {/* Left island: Upload & static analysis controls */}
-      <section className="island flex min-h-0 w-full shrink-0 flex-col overflow-hidden lg:w-[400px]">
-        <header className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
-          <h1 className="text-sm font-semibold text-foreground">Playground</h1>
+      <section className="island flex min-h-0 w-full shrink-0 flex-col overflow-hidden lg:w-[420px]">
+        <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-7 items-center justify-center rounded-lg border border-primary/25 bg-primary-soft text-primary">
+              <Cpu className="size-3.5" strokeWidth={2} />
+            </span>
+            <div>
+              <h1 className="text-sm font-semibold leading-tight text-foreground">Playground</h1>
+              <p className="text-[11px] text-subtle-foreground">
+                Static headless decompilation &amp; reconstruction
+              </p>
+            </div>
+          </div>
           <Badge variant={status?.enabled ? "success" : "neutral"}>
             {status?.enabled ? "enabled" : "read-only"}
           </Badge>
         </header>
 
         <div className="code-scroll flex-1 space-y-4 overflow-y-auto p-4 text-sm">
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Upload a compiled binary (<code className="font-mono text-foreground">.exe</code>,{" "}
-            <code className="font-mono text-foreground">.dll</code>,{" "}
-            <code className="font-mono text-foreground">.so</code>,{" "}
-            <code className="font-mono text-foreground">.o</code>, ELF) for{" "}
-            <span className="text-foreground">static</span> headless decompilation. Uploaded files
-            are never executed.
-          </p>
-
           {status && !status.enabled && (
-            <div className="rounded-md border border-border bg-surface p-3 text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-lg border border-border bg-surface/60 p-3 text-xs leading-relaxed text-muted-foreground">
               {!status.pipeline_available ? (
                 <>
-                  The lightweight UI image does not include Ghidra. Run{" "}
-                  <code className="font-mono text-foreground">
-                    python -m src.ui_server --enable-playground
-                  </code>{" "}
-                  inside <code className="font-mono text-foreground">ghidra-re-dataset</code> to
-                  analyze binaries here.
+                  The lightweight UI image does not include Ghidra. Run the UI inside{" "}
+                  <code className="font-mono text-foreground">ghidra-re-dataset</code> with{" "}
+                  <code className="font-mono text-foreground">--enable-playground</code>.
                 </>
               ) : (
                 <>
@@ -156,15 +196,57 @@ export function PlaygroundView() {
             </div>
           )}
 
-          <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border-strong bg-surface/50 px-4 py-6 text-center transition-colors hover:border-primary/60 hover:bg-surface">
-            <Upload className="size-5 text-muted-foreground" strokeWidth={1.75} />
-            <span className="font-mono text-xs text-foreground">
-              {file ? file.name : "Choose binary (.exe, .dll, .so, .o)"}
+          {/* Drag-and-drop binary upload */}
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={onDrop}
+            className={cn(
+              "group relative flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-all duration-150",
+              dragging
+                ? "border-primary bg-primary-soft/50"
+                : file
+                  ? "border-border-strong bg-canvas/60 hover:border-primary/50"
+                  : "border-border-strong bg-canvas/40 hover:border-primary/60 hover:bg-surface/60"
+            )}
+          >
+            <span
+              className={cn(
+                "flex size-10 items-center justify-center rounded-xl border transition-colors",
+                file
+                  ? "border-primary/30 bg-primary-soft text-primary"
+                  : "border-border bg-surface text-muted-foreground group-hover:text-foreground"
+              )}
+            >
+              {file ? (
+                <FileCode2 className="size-5" strokeWidth={1.75} />
+              ) : (
+                <Upload className="size-5" strokeWidth={1.75} />
+              )}
+            </span>
+            <span className="max-w-full truncate font-mono text-xs font-medium text-foreground">
+              {file ? file.name : "Drop binary here or click to browse"}
+            </span>
+            <span className="text-xs text-subtle-foreground">
+              {file
+                ? `${(file.size / 1024).toFixed(1)} KB · never executed`
+                : ".exe, .dll, .so, .o, ELF (max 10 MB)"}
             </span>
             {file && (
-              <span className="font-mono text-xs text-subtle-foreground">
-                {(file.size / 1024).toFixed(1)} KB
-              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setFile(null);
+                }}
+                aria-label="Remove file"
+                className="absolute right-2.5 top-2.5 rounded-md p-1 text-subtle-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+              >
+                <X className="size-3.5" />
+              </button>
             )}
             <input
               type="file"
@@ -174,7 +256,8 @@ export function PlaygroundView() {
             />
           </label>
 
-          <div className="space-y-3">
+          {/* Binary metadata */}
+          <div className="space-y-3 rounded-xl border border-border bg-canvas/45 p-3.5">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                 Entry offset (hex or decimal)
@@ -192,126 +275,116 @@ export function PlaygroundView() {
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                   Lang
                 </label>
-                <NativeSelect value={lang} onChange={(e) => setLang(e.target.value)} className="w-full">
-                  <option value="c">c</option>
-                  <option value="cpp">cpp</option>
-                  <option value="rust">rust</option>
-                  <option value="zig">zig</option>
-                </NativeSelect>
+                <Select
+                  value={lang}
+                  onValueChange={setLang}
+                  options={LANG_OPTIONS}
+                  ariaLabel="Source language"
+                  className="w-full"
+                />
               </div>
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                   Arch
                 </label>
-                <NativeSelect value={arch} onChange={(e) => setArch(e.target.value)} className="w-full">
-                  <option value="x86_64">x86_64</option>
-                  <option value="aarch64">aarch64</option>
-                </NativeSelect>
+                <Select
+                  value={arch}
+                  onValueChange={setArch}
+                  options={ARCH_OPTIONS}
+                  ariaLabel="Architecture"
+                  className="w-full"
+                />
               </div>
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                   Opt
                 </label>
-                <NativeSelect
+                <Select
                   value={optLevel}
-                  onChange={(e) => setOptLevel(e.target.value)}
+                  onValueChange={setOptLevel}
+                  options={OPT_OPTIONS}
+                  ariaLabel="Optimization level"
                   className="w-full"
-                >
-                  <option value="-O0">-O0</option>
-                  <option value="-O1">-O1</option>
-                  <option value="-Os">-Os</option>
-                  <option value="-O2">-O2</option>
-                  <option value="-O3">-O3</option>
-                </NativeSelect>
+                />
               </div>
             </div>
+          </div>
 
-            <label className="flex items-center gap-2 pt-1 text-sm text-secondary-foreground cursor-pointer">
-              <input
-                type="checkbox"
+          {/* LLM reconstruction card */}
+          <div className="rounded-xl border border-border bg-canvas/45 transition-colors">
+            <div className="flex items-center justify-between gap-3 px-3.5 py-3">
+              <div className="flex items-center gap-2.5">
+                <Sparkles
+                  className={cn("size-4 shrink-0", runLlm ? "text-primary" : "text-subtle-foreground")}
+                  strokeWidth={1.75}
+                />
+                <div>
+                  <div className="text-sm font-medium text-foreground">LLM reconstruction</div>
+                  <div className="text-xs text-subtle-foreground">
+                    Generate reasoning trace &amp; clean source
+                  </div>
+                </div>
+              </div>
+              <Switch
                 checked={runLlm}
-                onChange={(e) => setRunLlm(e.target.checked)}
-                className="accent-primary"
+                onCheckedChange={setRunLlm}
+                ariaLabel="Reconstruct with LLM"
               />
-              Reconstruct &amp; explain with LLM
-            </label>
+            </div>
 
             {runLlm && (
-              <div className="space-y-3 rounded-lg border border-border bg-surface/40 p-3">
+              <div className="space-y-3 border-t border-border p-3.5">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                    Provider / backend
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    Provider
                   </label>
-                  <NativeSelect
+                  <Select
                     value={llmBackend}
-                    onChange={(e) => handleBackendChange(e.target.value)}
+                    onValueChange={handleBackendChange}
+                    options={providerOptions}
+                    ariaLabel="LLM Provider"
                     className="w-full"
-                  >
-                    {(providers.length > 0
-                      ? providers
-                      : [
-                          { id: "opencode_cli", label: "OpenCode CLI" },
-                          { id: "opencode_zen", label: "OpenCode Zen API" },
-                          { id: "openrouter", label: "OpenRouter" },
-                          { id: "codex_cli", label: "Codex CLI" },
-                          { id: "openai_api", label: "OpenAI-Compatible / Ollama" },
-                        ]
-                    ).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </NativeSelect>
-                </div>
-
-                <datalist id="playground-provider-models">
-                  {(currentProvider?.models ?? []).map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                    Model (pick or type custom)
-                  </label>
-                  <Input
-                    list="playground-provider-models"
-                    value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
-                    placeholder="e.g. opencode/qwen3-coder"
-                    className="font-mono"
+                    menuMinWidth={340}
                   />
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    Model
+                  </label>
+                  <ModelSelect
+                    value={llmModel}
+                    onValueChange={setLlmModel}
+                    models={currentProvider?.models ?? []}
+                    providerLabel={currentProvider?.label}
+                    ariaLabel="Reconstruction model"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                     Reasoning effort
                   </label>
-                  <NativeSelect
+                  <Select
                     value={llmEffort}
-                    onChange={(e) => setLlmEffort(e.target.value)}
+                    onValueChange={setLlmEffort}
+                    options={effortOptions}
+                    ariaLabel="Reasoning effort"
                     className="w-full"
-                  >
-                    {(status?.efforts ?? ["none", "low", "medium", "high", "xhigh", "max"]).map(
-                      (ef) => (
-                        <option key={ef} value={ef}>
-                          {ef}
-                        </option>
-                      )
-                    )}
-                  </NativeSelect>
+                    menuMinWidth={260}
+                  />
                 </div>
 
                 {llmBackend === "openai_api" && (
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                    <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
                       Base URL
                     </label>
                     <Input
                       value={llmBaseUrl}
                       onChange={(e) => setLlmBaseUrl(e.target.value)}
                       placeholder="http://host.docker.internal:11434/v1"
-                      className="font-mono"
+                      className="font-mono text-[13px]"
                     />
                   </div>
                 )}
@@ -320,7 +393,7 @@ export function PlaygroundView() {
           </div>
 
           {error && (
-            <div className="rounded-md border border-destructive/30 bg-destructive-soft px-3 py-2 text-xs text-destructive">
+            <div className="rounded-lg border border-destructive/30 bg-destructive-soft px-3.5 py-2.5 text-xs text-destructive">
               {error}
             </div>
           )}
@@ -328,7 +401,7 @@ export function PlaygroundView() {
           <Button
             onClick={() => void handleAnalyze()}
             disabled={!file || running || status?.enabled === false}
-            className="w-full"
+            className="h-10 w-full"
           >
             <Cpu className="size-4" strokeWidth={1.75} />
             {running ? "Analyzing..." : "Analyze binary"}
@@ -345,7 +418,7 @@ export function PlaygroundView() {
           />
         ) : (
           <Tabs defaultValue="pseudo" className="flex min-h-0 flex-1 flex-col">
-            <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
               <TabsList>
                 <TabsTrigger value="pseudo">Ghidra pseudo-C</TabsTrigger>
                 <TabsTrigger value="disasm">Disassembly</TabsTrigger>

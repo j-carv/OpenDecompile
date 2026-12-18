@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1.7
+# Full interactive WebUI image built on top of ghidra-re-dataset.
+# Enables both the live Batch Runner (--enable-runner) and the static Playground
+# (--enable-playground) while ui_server.py still opens SQLite strictly read-only.
+
+FROM node:22-slim AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+FROM ghidra-re-dataset
+ENV GHIDRA_RE_OUTPUT_DIR=/workspace/output \
+    OPENDECOMPILE_WEB_DIST=/workspace/web/dist \
+    OPENDECOMPILE_ENABLE_RUNNER=1 \
+    OPENDECOMPILE_ENABLE_PLAYGROUND=1
+
+WORKDIR /workspace
+RUN pip install --no-cache-dir "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0"
+
+COPY src ./src
+COPY scripts ./scripts
+COPY configs ./configs
+COPY prompts ./prompts
+COPY --from=web-builder /web/dist ./web/dist
+
+EXPOSE 8000
+CMD ["python", "-m", "src.ui_server", "--host", "0.0.0.0", "--port", "8000"]

@@ -44,3 +44,19 @@ services:
     volumes:
       - ./output:/workspace/output
     restart: unless-stopped
+
+  ui-full:
+    <<: *pipeline-base
+    image: ghidra-re-dataset-ui-full
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ui-full
+    ports:
+      - "127.0.0.1:${UI_PORT:-8000}:8000"
+    environment:
+      GHIDRA_RE_OUTPUT_DIR: /workspace/output
+      OPENDECOMPILE_ENABLE_RUNNER: "1"
+      OPENDECOMPILE_ENABLE_PLAYGROUND: "1"
+    entrypoint: []
+    command: ["python", "-m", "src.ui_server", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped

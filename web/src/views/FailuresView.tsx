@@ -4,8 +4,8 @@ import { CodeBlock } from "@/components/CodeBlock";
 import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/dropdown";
 import { Input } from "@/components/ui/input";
-import { NativeSelect } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   api,
@@ -297,43 +297,40 @@ export function FailuresView({
               className="pl-9"
             />
           </div>
-          <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex items-center gap-2")}>
-            <NativeSelect
-              aria-label="Stage"
+          <div className={cn(selectedJobKey ? "grid grid-cols-3 gap-2" : "flex flex-wrap items-center gap-2")}>
+            <Select
+              ariaLabel="Stage"
               placeholder="All stages"
               value={initialStage}
-              onChange={(e) => onStageChange(e.target.value)}
-            >
-              {(facets.error_stage ?? []).map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
-            <NativeSelect
-              aria-label="Language"
+              onValueChange={onStageChange}
+              className={selectedJobKey ? "w-full" : "w-[140px]"}
+              options={[
+                { value: "", label: "All stages" },
+                ...(facets.error_stage ?? []).map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
+            <Select
+              ariaLabel="Language"
               placeholder="All langs"
               value={lang}
-              onChange={(e) => setLang(e.target.value)}
-            >
-              {facets.source_lang.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
-            <NativeSelect
-              aria-label="Architecture"
+              onValueChange={setLang}
+              className={selectedJobKey ? "w-full" : "w-[130px]"}
+              options={[
+                { value: "", label: "All langs" },
+                ...facets.source_lang.map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
+            <Select
+              ariaLabel="Architecture"
               placeholder="All archs"
               value={arch}
-              onChange={(e) => setArch(e.target.value)}
-            >
-              {facets.arch.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </NativeSelect>
+              onValueChange={setArch}
+              className={selectedJobKey ? "w-full" : "w-[130px]"}
+              options={[
+                { value: "", label: "All archs" },
+                ...facets.arch.map((v) => ({ value: v, label: v, mono: true })),
+              ]}
+            />
           </div>
         </div>
 
@@ -407,8 +404,10 @@ export function FailuresView({
                   type="button"
                   onClick={() => onSelectJobKey(item.job_key)}
                   className={cn(
-                    "block w-full px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
-                    active ? "bg-selection" : "hover:bg-surface-hover"
+                    "relative block w-full px-4 py-3 text-left transition-colors duration-100 cursor-pointer",
+                    active
+                      ? "bg-selection before:absolute before:inset-y-1.5 before:left-0 before:w-[3px] before:rounded-r before:bg-primary"
+                      : "hover:bg-surface-hover"
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">

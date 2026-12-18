@@ -247,6 +247,19 @@ export interface PlaygroundStatus {
   efforts: string[];
 }
 
+export interface PlaygroundStreamRequest {
+  file: File;
+  entry_offset: number;
+  source_lang: string;
+  arch: string;
+  opt_level: string;
+  run_llm: boolean;
+  llm_backend?: string;
+  reconstructor_model?: string;
+  reconstructor_reasoning_effort?: string;
+  llm_base_url?: string;
+}
+
 export interface PlaygroundAnalyzeRequest {
   filename: string;
   content_b64: string;
@@ -387,14 +400,27 @@ export const api = {
   playgroundAnalyze: (payload: PlaygroundAnalyzeRequest) =>
     postJson<PlaygroundResult>("/api/playground/analyze", payload),
   playgroundAnalyzeStream: async (
-    payload: PlaygroundAnalyzeRequest,
+    payload: PlaygroundStreamRequest,
     onEvent: (event: PlaygroundStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<void> => {
+    const form = new FormData();
+    form.append("file", payload.file, payload.file.name);
+    form.append("entry_offset", String(payload.entry_offset));
+    form.append("source_lang", payload.source_lang);
+    form.append("arch", payload.arch);
+    form.append("opt_level", payload.opt_level);
+    form.append("run_llm", String(payload.run_llm));
+    if (payload.llm_backend) form.append("llm_backend", payload.llm_backend);
+    if (payload.reconstructor_model) form.append("reconstructor_model", payload.reconstructor_model);
+    if (payload.reconstructor_reasoning_effort) {
+      form.append("reconstructor_reasoning_effort", payload.reconstructor_reasoning_effort);
+    }
+    if (payload.llm_base_url) form.append("llm_base_url", payload.llm_base_url);
+
     const res = await fetch("/api/playground/analyze/stream", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: form,
       signal,
     });
     if (!res.ok) {

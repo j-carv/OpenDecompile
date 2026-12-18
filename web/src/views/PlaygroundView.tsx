@@ -43,19 +43,6 @@ const OPT_OPTIONS: SelectOption[] = [
   { value: "-O3", label: "-O3", mono: true },
 ];
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const idx = result.indexOf(",");
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error("Failed to read file"));
-    reader.readAsDataURL(file);
-  });
-}
-
 export function PlaygroundView() {
   const [status, setStatus] = useState<PlaygroundStatus | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -195,15 +182,13 @@ export function PlaygroundView() {
     setStageMessage(`Uploading ${file.name}...`);
 
     try {
-      const content_b64 = await fileToBase64(file);
       const parsedOffset = offsetText.trim().startsWith("0x")
         ? Number.parseInt(offsetText.trim(), 16)
         : Number.parseInt(offsetText.trim() || "0", 10);
 
       await api.playgroundAnalyzeStream(
         {
-          filename: file.name,
-          content_b64,
+          file,
           entry_offset: Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0,
           source_lang: lang,
           arch,
@@ -342,8 +327,8 @@ export function PlaygroundView() {
             </span>
             <span className="text-xs text-subtle-foreground">
               {file
-                ? `${(file.size / 1024).toFixed(1)} KB · never executed`
-                : ".exe, .dll, .so, .o, ELF (max 10 MB)"}
+                ? `${file.size >= 1024 * 1024 ? `${(file.size / (1024 * 1024)).toFixed(2)} MB` : `${(file.size / 1024).toFixed(1)} KB`} · never executed`
+                : ".exe, .dll, .so, .o, ELF (max 100 MB)"}
             </span>
             {file && !running && (
               <button

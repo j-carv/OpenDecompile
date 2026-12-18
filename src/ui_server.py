@@ -30,10 +30,10 @@ from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -1706,7 +1706,18 @@ def create_app(
         }
 
     @app.post("/api/playground/analyze/stream")
-    async def playground_analyze_stream(req: PlaygroundRequest) -> StreamingResponse:
+    async def playground_analyze_stream(
+        file: Annotated[UploadFile, File()],
+        entry_offset: Annotated[int, Form()] = 0,
+        source_lang: Annotated[str, Form()] = "c",
+        arch: Annotated[str, Form()] = "x86_64",
+        opt_level: Annotated[str, Form()] = "-O2",
+        run_llm: Annotated[bool, Form()] = False,
+        llm_backend: Annotated[str | None, Form()] = None,
+        reconstructor_model: Annotated[str | None, Form()] = None,
+        reconstructor_reasoning_effort: Annotated[str | None, Form()] = None,
+        llm_base_url: Annotated[str | None, Form()] = None,
+    ) -> StreamingResponse:
         if not playground_enabled:
             raise HTTPException(
                 status_code=403,
@@ -1717,14 +1728,40 @@ def create_app(
                 status_code=400,
                 detail="Pipeline runtime is not installed in the lightweight UI image. Run the UI inside ghidra-re-dataset to use Playground.",
             )
+
+        max_bytes = 100 * 1024 * 1024
+        safe_name = Path(file.filename or "sample.bin").name or "sample.bin"
+        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="od_play_")
+        bin_path = Path(tmp_dir_obj.name) / safe_name
+
+        total_bytes = 0
+        header_bytes = b""
         try:
-            raw_bytes = base64.b64decode(req.content_b64, validate=True)
+            with bin_path.open("wb") as out_f:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    if not header_bytes:
+                        header_bytes = chunk[:16]
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        tmp_dir_obj.cleanup()
+                        raise HTTPException(
+                            status_code=413, detail="Binary exceeds 100 MB safety limit."
+                        )
+                    out_f.write(chunk)
+        except HTTPException:
+            raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
-        if not raw_bytes:
+            tmp_dir_obj.cleanup()
+            raise HTTPException(status_code=400, detail=f"Failed to read upload: {exc}") from exc
+        finally:
+            await file.close()
+
+        if total_bytes == 0:
+            tmp_dir_obj.cleanup()
             raise HTTPException(status_code=400, detail="Uploaded binary is empty.")
-        if len(raw_bytes) > 10 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
 
         from src.config import LLMBackend, PipelineConfig
         from src.decompiler_backends import create_decompiler
@@ -1734,39 +1771,36 @@ def create_app(
         from src.reconstructor import ReconstructionResult
 
         overrides: dict[str, Any] = {}
-        if req.llm_backend:
-            if req.llm_backend not in _VALID_BACKENDS:
-                raise HTTPException(
-                    status_code=400, detail=f"Unsupported backend: {req.llm_backend}"
-                )
-            overrides["llm_backend"] = LLMBackend(req.llm_backend)
-        if req.reconstructor_model and req.reconstructor_model.strip():
-            overrides["reconstructor_model"] = req.reconstructor_model.strip()
-        if req.reconstructor_reasoning_effort:
-            if req.reconstructor_reasoning_effort not in SUPPORTED_EFFORTS:
+        if llm_backend:
+            if llm_backend not in _VALID_BACKENDS:
+                tmp_dir_obj.cleanup()
+                raise HTTPException(status_code=400, detail=f"Unsupported backend: {llm_backend}")
+            overrides["llm_backend"] = LLMBackend(llm_backend)
+        if reconstructor_model and reconstructor_model.strip():
+            overrides["reconstructor_model"] = reconstructor_model.strip()
+        if reconstructor_reasoning_effort:
+            if reconstructor_reasoning_effort not in SUPPORTED_EFFORTS:
+                tmp_dir_obj.cleanup()
                 raise HTTPException(status_code=400, detail="Invalid reasoning effort.")
-            overrides["reconstructor_reasoning_effort"] = req.reconstructor_reasoning_effort
-        if req.llm_base_url and req.llm_base_url.strip():
-            overrides["llm_base_url"] = req.llm_base_url.strip()
+            overrides["reconstructor_reasoning_effort"] = reconstructor_reasoning_effort
+        if llm_base_url and llm_base_url.strip():
+            overrides["llm_base_url"] = llm_base_url.strip()
 
         cfg = PipelineConfig(**overrides)
-        fmt = _detect_binary_format(raw_bytes)
-        safe_name = Path(req.filename).name or "sample.bin"
+        fmt = _detect_binary_format(header_bytes)
 
         def _ndjson(obj: dict[str, Any]) -> str:
             return json.dumps(obj, ensure_ascii=False) + "\n"
 
         async def _stream() -> AsyncIterator[str]:
-            yield _ndjson(
-                {
-                    "type": "stage",
-                    "stage": "ghidra",
-                    "message": f"Importing {safe_name} ({fmt}) into Ghidra Headless...",
-                }
-            )
-            with tempfile.TemporaryDirectory(prefix="od_play_") as tmp_str:
-                bin_path = Path(tmp_str) / safe_name
-                bin_path.write_bytes(raw_bytes)
+            try:
+                yield _ndjson(
+                    {
+                        "type": "stage",
+                        "stage": "ghidra",
+                        "message": f"Importing {safe_name} ({fmt}, {total_bytes / (1024 * 1024):.1f} MB) into Ghidra Headless...",
+                    }
+                )
                 decompiler = create_decompiler(cfg)
                 if isinstance(decompiler, GhidraRunner):
                     loop = asyncio.get_running_loop()
@@ -1781,7 +1815,7 @@ def create_app(
                         try:
                             return decompiler.decompile_function(
                                 bin_path,
-                                req.entry_offset,
+                                entry_offset,
                                 max_callee_depth=1,
                                 timeout_seconds=120,
                                 no_analysis=True,
@@ -1806,28 +1840,30 @@ def create_app(
                         decomp = await asyncio.to_thread(
                             decompiler.decompile_function,
                             bin_path,
-                            req.entry_offset,
+                            entry_offset,
                         )
                     except (GhidraError, RuntimeError) as exc:
                         yield _ndjson({"type": "error", "detail": str(exc)})
                         return
+            finally:
+                tmp_dir_obj.cleanup()
 
             result: dict[str, Any] = {
                 "filename": safe_name,
                 "format": fmt,
-                "size_bytes": len(raw_bytes),
+                "size_bytes": total_bytes,
                 "entry_address": decomp.entry_address,
                 "decompiled_c": decomp.decompiled_c,
                 "disassembly": decomp.disassembly,
                 "elapsed_seconds": round(decomp.elapsed_seconds, 2),
                 "reasoning_trace": None,
                 "reconstructed_code": None,
-                "llm_backend": str(cfg.llm_backend) if req.run_llm else None,
-                "reconstructor_model": cfg.reconstructor_model if req.run_llm else None,
+                "llm_backend": str(cfg.llm_backend) if run_llm else None,
+                "reconstructor_model": cfg.reconstructor_model if run_llm else None,
             }
             yield _ndjson({"type": "ghidra_done", "result": result})
 
-            if not req.run_llm:
+            if not run_llm:
                 yield _ndjson({"type": "done", "result": result})
                 return
 
@@ -1847,9 +1883,9 @@ def create_app(
                 "and `reconstructed_code` (string)."
             )
             user_prompt = (
-                f"Target language: {req.source_lang}\n"
-                f"Architecture: {req.arch}\n"
-                f"Optimization hint: {req.opt_level}\n"
+                f"Target language: {source_lang}\n"
+                f"Architecture: {arch}\n"
+                f"Optimization hint: {opt_level}\n"
                 f"Binary: {safe_name} ({fmt}, entry {decomp.entry_address})\n\n"
                 f"## Ghidra Pseudo-C\n```c\n{decomp.decompiled_c}\n```\n\n"
                 f"## Disassembly\n```asm\n{decomp.disassembly}\n```"
@@ -2143,8 +2179,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded binary is empty.")
-        if len(raw_bytes) > 10 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Binary exceeds 10 MB safety limit.")
+        if len(raw_bytes) > 100 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Binary exceeds 100 MB safety limit.")
 
         from src.config import Architecture, LLMBackend, OptLevel, PipelineConfig, SourceLang
         from src.decompiler_backends import create_decompiler

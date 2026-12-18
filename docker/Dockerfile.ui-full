@@ -17,7 +17,7 @@ ENV GHIDRA_RE_OUTPUT_DIR=/workspace/output \
     OPENDECOMPILE_ENABLE_PLAYGROUND=1
 
 WORKDIR /workspace
-RUN pip install --no-cache-dir "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0"
+RUN pip install --no-cache-dir "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "python-multipart>=0.0.12"
 
 COPY src ./src
 COPY scripts ./scripts

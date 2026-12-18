@@ -16,7 +16,7 @@ ENV PYTHONUNBUFFERED=1 \
     OPENDECOMPILE_WEB_DIST=/app/web/dist
 
 WORKDIR /app
-RUN pip install --no-cache-dir "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0"
+RUN pip install --no-cache-dir "fastapi>=0.115.0" "uvicorn[standard]>=0.32.0" "python-multipart>=0.0.12"
 
 COPY src/ui_server.py ./src/ui_server.py
 COPY --from=web-builder /web/dist ./web/dist
